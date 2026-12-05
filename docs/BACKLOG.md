@@ -1,7 +1,13 @@
 # Remaining work
 
+- Continue visual testing of Vulkan/FSR3, especially subtle edge
+  shimmer and stationary texture animation. Current contract: [Graphics](FSR3.md).
+- Confirm macOS's blank-world startup pause is resolved with loading-screen
+  preparation; compare cold and cached launches on the actual device.
+- Capture the unexpected Novus combat exit through the manual debugger launcher.
+
 - Collect manual gameplay results on Windows ARM64 and Linux x64; extend the
-  confirmed macOS ARM64 and CM5/Linux ARM64 runs to longer sessions and reloads.
+  confirmed macOS ARM64 and Linux ARM64 runs to longer sessions and reloads.
 - Fix concrete gameplay, menu, mission-transition and performance reports from
   continued play. Use the focused checklist in [Manual testing](MANUAL_TESTING.md).
 - Broaden coverage on older GPUs and physical controllers/haptics, and exercise

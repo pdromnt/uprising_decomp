@@ -61,7 +61,7 @@ static void world_packet_capture(GameMemory *memory,GameAddress address,
     memcpy(output,words,sizeof(*output));
 }
 static void world_packet_capture_vertices(GameMemory *memory,
-    const RenderArenaPacket *packet,GameWorldVertexInput input[32]){
+    const RenderArenaPacket *packet,GameWorldVertexInput input[32],uint32_t references[32]){
     uint32_t *indices=render_arena_indices(packet->vertices,packet->count);
     RenderArenaUv *uv=render_arena_uv(packet->attributes,packet->count);
     uint32_t index;
@@ -88,6 +88,7 @@ static void world_packet_capture_vertices(GameMemory *memory,
         else if(scene_attribute)++world_stats.scene_uv;
         else ++world_stats.guest_uv;
         vertex_input->x=vertex?vertex->position[0]:read_f32(memory,reference);
+        references[index]=reference;
         vertex_input->y=vertex?vertex->position[1]:read_f32(memory,reference+4u);
         vertex_input->depth=vertex?vertex->position[2]:read_f32(memory,reference+8u);
         vertex_input->light=vertex?vertex->light:read_f32(memory,reference+12u);
@@ -195,7 +196,7 @@ int world_renderer_submit(GameMemory *memory,GameAddress node,
                         memory,palette+palette_index);
                 if(memory->fault)goto finish;
             }
-            world_packet_capture_vertices(memory,&packet,command->input);
+            world_packet_capture_vertices(memory,&packet,command->input,command->motion_references);
         }
         if (memory->fault) goto finish;
         scan = scan_next;
@@ -303,6 +304,7 @@ int world_renderer_submit_owned(GameAddress head,struct TerrainAsset *terrain,
                 ++captured.scene_vertices;
             }
             input->x=vertex->position[0];input->y=vertex->position[1];
+            command->motion_references[index]=reference;
             input->depth=vertex->position[2];input->light=vertex->light;
             if(arena_uv){input->u=arena_uv[index].u;
                 input->v=arena_uv[index].v;++captured.native_uv;}
@@ -436,7 +438,9 @@ int world_renderer_draw_commands(const WorldRenderCommand *commands,
             GameWorldPolygonParams params={flags,width,height,fog_scale,fog_max,fog_start,fog_factor,projection_magic};
             if(!game_screen_build_world_polygon(native_vertices,
                 command->input,count,&params))goto finish;
-            if(!ops->polygon(ops->context,native_vertices,count))goto finish;
+            if(ops->motion_polygon){
+                if(!ops->motion_polygon(ops->context,native_vertices,count,command->motion_references))goto finish;
+            }else if(!ops->polygon(ops->context,native_vertices,count))goto finish;
         }
 
         if (!(texture_flags & 0x10u) && (flags & 0x100u))

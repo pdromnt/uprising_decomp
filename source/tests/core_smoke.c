@@ -1,4 +1,7 @@
 #include "game_memory.h"
+#include "game_text_rasterizer.h"
+#include "render_motion.h"
+#include "gameplay_clipper.h"
 #include "host_file.h"
 #include "player_attachment.h"
 #include "game_initial_data.h"
@@ -39,6 +42,7 @@
 #include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
+#include <math.h>
 
 #define CHECK(condition) do { if (!(condition)) { \
     fprintf(stderr, "core check failed at line %d: %s\n", __LINE__, #condition); \
@@ -689,7 +693,172 @@ static int health_drop_request(void *context,GameAddress parent,GameAddress moti
     if(parent!=0x1234u || motion!=0x5678u)return 0;
     *accepted=probe->accepted;return probe->ok;
 }
+static int check_sparse_text_lock(void){
+    GameMemory memory;GameTextTarget target={0};uint32_t range[2]={UINT32_MAX,0};
+    uint8_t *state=calloc(1,0x240000);uint8_t pixels[32*16*2],reference[sizeof(pixels)];
+    unsigned i,pass;
+    CHECK(state);game_memory_initialize(&memory,state,0x400000,0x240000);
+    /* A synthetic five-row glyph with clipping, background and two writes in
+     * one borrowed lock. Tracking must change neither pixels nor text state. */
+    for(i=0;i<25;i++)game_memory_write_u8(&memory,0x575c40+i,(uint8_t)(i%2));
+    game_memory_write_u8(&memory,0x59d448,1);
+    game_memory_write_u8(&memory,0x5ad3a8+6,255);
+    game_memory_write_u32(&memory,0x59d46c,1);
+    game_memory_write_u32(&memory,0x59d450,3);game_memory_write_u32(&memory,0x59d454,19);
+    game_memory_write_u32(&memory,0x59d458,2);game_memory_write_u32(&memory,0x59d45c,12);
+    target.pixels=pixels;target.pixel_bytes=sizeof(pixels);target.stride=32;target.rgb565=1;
+    for(pass=0;pass<2;pass++){
+        for(i=0;i<sizeof(pixels);i+=2){pixels[i]=0x1f;pixels[i+1]=0xf8;}
+        target.written_range=pass?range:NULL;
+        game_memory_write_u32(&memory,0x62970c,1);game_memory_write_u32(&memory,0x629708,1);
+        game_text_rasterize_bytes(&memory,(const uint8_t *)"AA",3,&target,20);
+        game_memory_write_u32(&memory,0x62970c,12);game_memory_write_u32(&memory,0x629708,8);
+        game_text_rasterize_bytes(&memory,(const uint8_t *)"A",2,&target,20);
+        CHECK(!memory.fault);
+        if(!pass)memcpy(reference,pixels,sizeof(pixels));
+    }
+    CHECK(!memcmp(reference,pixels,sizeof(pixels)) && range[0]<range[1] && range[1]<=32*16);
+    for(i=0;i<32*16;i++)if(pixels[i*2]!=0x1f || pixels[i*2+1]!=0xf8)CHECK(i>=range[0] && i<range[1]);
+    range[0]=UINT32_MAX;range[1]=0;
+    game_text_rasterize_bytes(&memory,(const uint8_t *)"",1,&target,20);
+    CHECK(!memory.fault && range[0]==UINT32_MAX && range[1]==0);
+    target.pixel_bytes=1;
+    game_text_rasterize_bytes(&memory,(const uint8_t *)"A",2,&target,20);
+    CHECK(memory.fault && range[0]==UINT32_MAX && range[1]==0);
+    free(state);return 0;
+}
+static int motion_source_lookup(void *context,uint32_t reference,RenderMotionSource *out){
+    if(!reference || reference>3)return 0;
+    *out=((RenderMotionSource *)context)[reference-1];return 1;
+}
+static int check_motion_clipping(void){
+    RenderMotionHistory history={0};RenderMotionSource source[3]={{0}};
+    float previous_a[3]={10,4,0.25f},previous_b[3]={30,8,0.5f},unused[3],out[4];
+    GameMemory memory;uint8_t bytes[64]={0};unsigned i,pass;
+    source[0].key=100;source[0].current[0]=20;source[0].current[1]=6;source[0].current[2]=0.5f;
+    source[1].key=200;source[1].current[0]=40;source[1].current[1]=10;source[1].current[2]=0.25f;
+    source[2].parents[0]=1;source[2].parents[1]=2;source[2].fraction=0.25f;
+    CHECK(!render_motion_sample(&history,1,100,previous_a,unused));
+    CHECK(!render_motion_sample(&history,1,200,previous_b,unused));
+    source[2].screen_space=1;source[2].current[2]=0.4375f;
+    CHECK(render_motion_resolve(&history,2,3,motion_source_lookup,source,out));
+    CHECK(out[0]==18.75f && out[2]==1.625f && out[3]==1);
+    source[2].screen_space=0;source[2].current[2]=0.4f;
+    CHECK(render_motion_resolve(&history,2,3,motion_source_lookup,source,out));
+    CHECK(out[0]==18 && out[2]>1.39999f && out[2]<1.40001f);
+    source[2].parents[0]=3;
+    CHECK(!render_motion_resolve(&history,2,3,motion_source_lookup,source,out) && !out[3]);
+    source[2].parents[0]=1;source[2].parents[1]=0;
+    CHECK(!render_motion_resolve(&history,2,3,motion_source_lookup,source,out) && !out[3]);
+    render_motion_release(&history);
+    /* Exercise the real near/screen clippers, keeping their geometric stores
+     * unchanged while recording the edge and the exact rounded fraction. */
+    for(pass=0;pass<2;pass++){
+        RenderArena *arena;GameplayClipStatus status={0};GameplayClipCursors cursors;
+        uint32_t base=render_arena_view(0),packet=render_arena_view(3),tail=0,result;unsigned clips=0;
+        const float bounds[4]={0,0,4,8};
+        CHECK(render_arena_initialize());arena=render_arena_current();
+        game_memory_initialize(&memory,bytes,0x1000,sizeof(bytes));
+        for(i=0;i<3;i++){
+            arena->indices[i]=base+i*16;arena->vertices[i].position[0]=i?2:-2;
+            arena->vertices[i].position[1]=i==2?6:2;
+            arena->vertices[i].position[2]=pass?(i?6:2):0.25f;
+        }
+        arena->packets[0]=(RenderArenaPacket){3,render_arena_view(1),0,0,0,0,{0}};
+        cursors=(GameplayClipCursors){base+64,render_arena_view(1)+64,render_arena_view(2),render_arena_view(1)+4096};
+        result=pass?gameplay_clipper_near_list_state(&memory,packet,4,20,&cursors,&status):
+            gameplay_clipper_screen_chain_state(&memory,packet,&tail,bounds,&cursors,&status);
+        CHECK(result && !memory.fault);
+        for(i=64;i<cursors.vertex-base;i+=16){
+            const RenderArenaMotionClip *clip=render_arena_motion_clip(base+i);
+            CHECK(clip && clip->previous && clip->current && clip->fraction==0.5f && clip->screen_space==!pass);clips++;
+        }
+        CHECK(clips==2);render_arena_begin_frame();CHECK(!render_arena_motion_clip(base+64));
+        render_arena_release();
+    }
+    return 0;
+}
+static int check_render_motion(void){
+    RenderMotionHistory history={0};float a[3]={4,8,0.125f},b[3]={12,6,0.25f},previous[3],packed[4];
+    uint32_t page;uint64_t first_key,second_key;
+    {RenderMotionCamera pose={0};unsigned reason;
+    float view[12]={1,0,0,0,0,1,0,0,0,0,1,0};
+    CHECK(render_motion_camera(&pose,1,1000000,view,2048)==RENDER_CAMERA_INITIAL);
+    view[3]=-32;CHECK(!render_motion_camera(&pose,2,17000000,view,2048));
+    view[3]=-4096;CHECK(render_motion_camera(&pose,3,33000000,view,2048)==RENDER_CAMERA_POSE);
+    CHECK(!render_motion_camera(&pose,4,49000000,view,2048));
+    CHECK(render_motion_camera(&pose,5,400000000,view,2048)==RENDER_CAMERA_TIME);
+    CHECK(render_motion_camera(&pose,7,416000000,view,2048)==RENDER_CAMERA_GAP);
+    CHECK(render_motion_camera(&pose,8,415000000,view,2048)==RENDER_CAMERA_TIME);
+    memset(&pose,0,sizeof(pose));
+    /* Views around the yaw wrap are adjacent, despite opposite signed angles. */
+    view[3]=0;view[0]=view[10]=cosf(.01f);view[2]=sinf(.01f);view[8]=-view[2];
+    CHECK(render_motion_camera(&pose,1,0,view,2048)==RENDER_CAMERA_INITIAL);
+    view[2]=-view[2];view[8]=-view[8];CHECK(!render_motion_camera(&pose,2,16000000,view,2048));
+    view[0]=view[10]=0;view[2]=1;view[8]=-1;
+    CHECK(render_motion_camera(&pose,3,32000000,view,2048)==RENDER_CAMERA_POSE);
+    /* Turning far from the world origin changes view translation enormously,
+     * although the camera itself stays put. Compare inverse poses instead. */
+    memset(&pose,0,sizeof(pose));memset(view,0,sizeof(view));
+    view[0]=view[5]=view[10]=1;view[3]=-65536;
+    CHECK(render_motion_camera(&pose,1,0,view,2048)==RENDER_CAMERA_INITIAL);
+    view[0]=view[10]=cosf(.1f);view[2]=sinf(.1f);view[8]=-view[2];
+    view[3]=-view[0]*65536;view[11]=-view[8]*65536;
+    CHECK(!render_motion_camera(&pose,2,16000000,view,2048));
+    view[0]=NAN;reason=render_motion_camera(&pose,4,48000000,view,2048);
+    CHECK(reason==RENDER_CAMERA_INVALID && !pose.frame);
+    }
+    {RenderMotionPlane plane={0};float corners[4][4];
+    float bounds[4]={8,12,72,60},uv[4]={0,0,2,1.5f};
+    CHECK(!render_motion_plane(&plane,1,7,bounds,uv,corners) && !corners[0][3]);
+    uv[0]=.25f;uv[2]=2.25f;uv[1]=-.125f;uv[3]=1.375f;
+    CHECK(render_motion_plane(&plane,2,7,bounds,uv,corners));
+    CHECK(corners[0][0]==16 && corners[0][1]==8 && corners[2][0]==80 && corners[2][1]==56 && corners[2][3]==1);
+    CHECK(!render_motion_plane(&plane,4,7,bounds,uv,corners)); /* visibility gap */
+    CHECK(!render_motion_plane(&plane,5,8,bounds,uv,corners)); /* resource reload */
+    uv[0]+=4;uv[2]+=4;
+    CHECK(!render_motion_plane(&plane,6,8,bounds,uv,corners) && !corners[2][3]); /* wrap/cut */
+    CHECK(render_motion_plane(&plane,7,8,bounds,uv,corners));
+    uv[2]=uv[0];CHECK(!render_motion_plane(&plane,8,8,bounds,uv,corners) && !plane.frame);
+    }
+    {float jitter[2],repeat[2];unsigned i;
+    CHECK(!render_motion_jitter(0,0,jitter) && jitter[0]==0 && jitter[1]==0);
+    CHECK(render_motion_jitter(0,8,jitter) && jitter[0]==0 && fabsf(jitter[1]+1.0f/6.0f)<0.000001f);
+    for(i=0;i<72;i++){
+        CHECK(render_motion_jitter(i,72,jitter) && render_motion_jitter(i+72,72,repeat));
+        CHECK(!memcmp(jitter,repeat,sizeof(jitter)) && fabsf(jitter[0])<=0.5f && fabsf(jitter[1])<=0.5f && (jitter[0]!=0 || jitter[1]!=0));
+    }}
+    CHECK(!render_motion_sample(&history,1,42,a,previous));
+    CHECK(render_motion_sample(&history,2,42,b,previous) && !memcmp(previous,a,sizeof(a)));
+    CHECK(render_motion_sample(&history,2,42,b,previous) && !memcmp(previous,a,sizeof(a)));
+    CHECK(!render_motion_sample(&history,2,42,a,previous)); /* conflicting same-frame view */
+    CHECK(!render_motion_sample(&history,3,42,a,previous));
+    CHECK(render_motion_sample(&history,4,42,b,previous) && !memcmp(previous,a,sizeof(a)));
+    CHECK(!render_motion_sample(&history,6,42,b,previous)); /* visibility gap */
+    render_motion_reset(&history);
+    CHECK(!render_motion_sample(&history,7,42,b,previous));
+    CHECK(!render_motion_sample(&history,8,0,b,previous));
+    CHECK(render_motion_projective(packed,b,a) && packed[0]==8 && packed[1]==16 && packed[2]==2 && packed[3]==1);
+    a[2]=0;CHECK(!render_motion_projective(packed,b,a) && packed[3]==0);
+    render_motion_release(&history);CHECK(!history.entries);
+    page=scene_projection_storage_allocate(32,"mesh transformed");CHECK(page);
+    first_key=scene_projection_storage_vertex_key(page);CHECK(first_key);
+    CHECK(scene_projection_storage_vertex_key(page+16)!=first_key && !scene_projection_storage_vertex_key(page+1));
+    CHECK(scene_projection_storage_free(page) && !scene_projection_storage_vertex_key(page));
+    page=scene_projection_storage_allocate(32,"mesh transformed");CHECK(page);
+    second_key=scene_projection_storage_vertex_key(page);CHECK(second_key && second_key!=first_key);
+    CHECK(scene_projection_storage_free(page));
+    CHECK(render_arena_initialize());
+    render_arena_current()->motion_keys[0]=UINT64_C(0x800000000000002a);
+    CHECK(render_arena_motion_key(render_arena_view(0))==UINT64_C(0x800000000000002a));
+    CHECK(!render_arena_motion_key(render_arena_view(0)+1));
+    render_arena_begin_frame();CHECK(!render_arena_motion_key(render_arena_view(0)));
+    render_arena_release();return 0;
+}
 int main(void) {
+    CHECK(check_motion_clipping()==0);
+    CHECK(check_render_motion()==0);
+    CHECK(check_sparse_text_lock()==0);
     {
         PlayerAttachmentState state={0};PlayerAttachmentFrame frame={0};GameMemory memory={0};
         HealthDropProbe probe={0,0,1};PlayerAttachmentServices services={0};

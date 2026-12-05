@@ -6,7 +6,11 @@ A behavior-focused reconstruction of **Uprising: Join or Die**, the 1997 game
 by Cyclone Studios. Game data is included alongside the source; original game
 content and third-party components retain their separate ownership and terms.
 
-The game runs ordinary C with native OpenGL rendering, without CPU/x87 emulation,
+The game uses Vulkan throughout, with optional FSR 3.1 temporal
+upscaling. Download the **runtime-...** CI artifact for your platform; it launches
+normally, without flags. See [Graphics](docs/FSR3.md) for current validation limits.
+
+The game runs ordinary C with native rendering, without CPU/x87 emulation,
 generated instruction execution, Glide or loading the original executable.
 Recovered IDs and bounded legacy layouts remain where they preserve behavior;
 this is still a decompilation, not a new engine.
@@ -24,7 +28,8 @@ Keep it beside `uprising.cln`, `FONTS/`, `GRIDS/`, `Music/` and `VIDEO/`, using 
 complete fonts supplied by this project. Assets resolve beside the executable,
 regardless of the launch directory. The macOS app contains its own assets.
 
-Target platforms: Windows x86/x64/ARM64, macOS ARM64, and Linux x64/ARM64.
+Target platforms: Windows x64/ARM64, macOS ARM64, and Linux x64/ARM64.
+A Vulkan 1.2-capable driver is required. macOS requires Apple Silicon and macOS 26+.
 CI builds native runtime packages for each target; see [Building](docs/BUILDING.md).
 macOS users may need to change some game keybindings in Options to avoid
 conflicts with macOS system shortcuts.
@@ -37,15 +42,22 @@ Legacy `FONTS/settings.cfg` and `FONTS/keymap.cfg` are imported on first use whe
 present. Saves and screenshots are separate user data. Screenshots are saved as
 PNG files in `scrshts/` under the user-data directory.
 
+Renderer preparation happens behind the level loading screen. A disposable
+`CONFIG/vulkan-pipelines.bin` cache speeds up later loads/launches. The first
+load, or a driver update, may take longer while shaders compile. No separate
+font library installation is required; the executable renders the supplied TTFs.
+
 Options → Graphics → **ADVANCED** provides:
 
 - **Display mode:** windowed or desktop fullscreen. The game stays 4:3 with black
   borders on wide monitors; windowed resolutions are 4:3 only.
-- **FSR1:** upscales gameplay, HUD and menus. Off uses a pixel-art scaling filter.
-  FSR requires an OpenGL 4.3 compatibility context; the base renderer does not.
-  macOS uses the default scaling filter because its OpenGL lacks this context.
-- **3D anti-aliasing:** Off or supported MSAA 2×/4×/8×, applied on the next mission
-  load. HUD, text, menus and 2D overlay draws remain outside the AA pass.
+- **FSR 3.1 (3D):** Off, Upscale or Native AA, with adjustable sharpening.
+  Available on supported Vulkan devices.
+  FSR processes the world separately from HUD and menus.
+  Menus and HUD use automatic spatial filtering at fractional display scales;
+  integer scaling keeps the original pixel edges crisp.
+- **3D anti-aliasing:** Edge AA when FSR is off; temporal AA when FSR is enabled.
+  HUD, text, menus and 2D artwork remain outside the AA pass.
 
 **Apply → KEEP** saves the choice. Unconfirmed changes revert after 20 seconds.
 Music and effects volume affect the game only. Movies continue while unfocused.
@@ -59,13 +71,13 @@ lobbies, IPX, modem and serial-cable connections are unsupported.
 
 ## Building and contributing
 
-Use MinGW-w64 GCC/G++, windres, CMake 3.24+ and Ninja on Windows:
+Use MinGW-w64 GCC/G++, windres, CMake 3.24+, Ninja and glslang on Windows:
 
 ```powershell
-./source/scripts/build.ps1 -Bits 32 -Tests
+./source/scripts/build.ps1 -Tests
 ```
 
-`source\scripts\build.bat` is the batch shortcut. Use `-Bits 64` for x64.
+`source\scripts\build.bat` is the batch shortcut. Local Windows builds output `uprising64.exe`.
 Outputs go beside the assets; CI packages each architecture as `uprising.exe`.
 See [Building](docs/BUILDING.md), [Codebase](docs/CODEBASE.md),
 [Remaining work](docs/BACKLOG.md) and [Manual testing](docs/MANUAL_TESTING.md).

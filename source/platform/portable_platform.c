@@ -7,7 +7,6 @@
 #include "portable_sdl.h"
 #include "portable_display.h"
 #include "host_file.h"
-#include <SDL3/SDL_opengl.h>
 #include "game_initial_data.h"
 #include "application_config.h"
 #include <stdio.h>
@@ -39,6 +38,7 @@
 #include "render_texture_cache.h"
 #include "level_load.h"
 #include "screen_primitives.h"
+#include "render_motion.h"
 #include "ui_tiled_image.h"
 #include "radar_compositor.h"
 #include "model_assets.h"
@@ -96,16 +96,18 @@ typedef struct PortablePlatform {
     void *graphics_owner;
 } PortablePlatform;
 
-#include "portable_gl1.inc"
+#include "portable_render.inc"
 
 int game_application_capture_png(GameApplication *app,const char *path){
     PortablePlatform *p=app->platform;RenderPixelView pixels={0};SDL_Surface *image;int ok;
-    if(!p || !p->window_opened || !path || !gl1_map_pixels(0,0,&pixels))return 0;
-    image=SDL_CreateSurfaceFrom((int)gl1_current->width,(int)gl1_current->height,
+    if(!p || !path)return 0;
+    if(!p->window_opened)return game_menu_capture_png(app,path);
+    if(!vk1_map(0,0,&pixels))return 0;
+    image=SDL_CreateSurfaceFrom((int)render_current->width,(int)render_current->height,
         SDL_PIXELFORMAT_RGB565,pixels.pixels,(int)pixels.stride);
     ok=image && SDL_SavePNG(image,path);
     SDL_DestroySurface(image);
-    if(!gl1_unmap_pixels())ok=0;
+    if(!vk1_unmap())ok=0;
     if(!ok)game_application_log(app,"PNG screenshot failed: %s\n",SDL_GetError());
     return ok;
 }
@@ -191,7 +193,7 @@ int game_application_ui_begin(GameApplication *app) {
         return 0;
     }
     if(!SDL_getenv("UPRISING_RECOMP_WINDOWED"))return 0;
-    return gl1_create(app,p);
+    return render_create(app,p);
 }
 
 /*439930: SDL-owned context and native fog/texture setup. */
@@ -207,44 +209,44 @@ int game_application_level_graphics_begin(GameApplication *a) {
         game_application_log(a,"%s\n",diagnostic);return 0;
     }
     /* Borrow the explicit SDL owner; foreground discovery is unnecessary. */
-    if(!gl1_open(game_menu_sdl_window(a))){
-        snprintf(diagnostic,sizeof(diagnostic),"native OpenGL window open failed: owner=%p",(void*)game_menu_sdl_window(a));game_application_log(a,"%s\n",diagnostic);return 0;
+    if(!vk1_open(game_menu_sdl_window(a),game_menu_vulkan(a))){
+        snprintf(diagnostic,sizeof(diagnostic),"native Vulkan window open failed: owner=%p",(void*)game_menu_sdl_window(a));game_application_log(a,"%s\n",diagnostic);return 0;
     }
     p->window_opened=1;p->capture_attempted=0;memcpy(&density,&bits,sizeof(density));
-    gl1_fog_generate(fog,density);
+    render_fog_generate(fog,density);
     if(!game_memory_write(&a->memory,0x5ad348,fog,sizeof(fog)))goto fail;
-    gl1_fog_color(0x83b9be);gl1_fog_table(fog);
-    gl1_filter(1,1);gl1_lod_bias(0.5f);
-    gl1_chroma_mode(1);gl1_chroma_value(0xff00ff);gl1_alpha_reference(255);
+    render_fog_color(0x83b9be);render_fog_table(fog);
+    render_filter(1,1);
+    render_chroma_mode(1);render_chroma_value(0xff00ff);render_alpha_reference(255);
     /*4176e0 immediately uploads the existing P8 palette after opening. */
     for(i=0;i<256;++i)palette[i]=game_memory_read_u32(&a->memory,0x5ad3a8+i*4);
     if(a->memory.fault)goto fail;
-    gl1_palette_range(palette,0,255);
+    render_palette_range(palette,0,255);
     if(!game_menu_game_palette(a,palette))goto fail;
     return 1;
-fail:gl1_close();p->window_opened=0;return 0;
+fail:render_close();p->window_opened=0;return 0;
 }
 /*4399b0, also used when the platform owner itself is retired. */
 int game_application_level_graphics_end(GameApplication *a) {
     PortablePlatform *p=a->platform;if(!p)return 1;
-    if(p->text_pixels_locked){gl1_unmap_pixels();p->text_pixels_locked=0;}
-    if(p->window_opened){gl1_close();p->window_opened=0;}
+    if(p->text_pixels_locked){vk1_unmap();p->text_pixels_locked=0;}
+    if(p->window_opened){render_close();p->window_opened=0;}
     return 1;
 }
 int game_level_screen_clear(GameApplication *a,int enabled) {
     PortablePlatform *p=a->platform;
     if(enabled || !p || !p->window_opened )return 0;
-    gl1_clear(0x83b9be,0,0xffff);return 1;
+    vk1_clear(0x83b9be,0,0xffff);return 1;
 }
 int game_level_screen_present(GameApplication *a,uint32_t interval) {
-    PortablePlatform *p=a->platform;int32_t signed_interval;
+    PortablePlatform *p=a->platform;(void)interval;
     /*Do not enter a backend's nested message pump after this frame requested
      *reload/termination. The level loop retires the existing display owner. */
     if(game_memory_read_u32(&a->memory,0x5ac970) || game_memory_read_u32(&a->memory,0x58360c) ||
        game_memory_read_u32(&a->memory,0x59d4c8))return !a->memory.fault;
     if(!p || !p->window_opened )return 0;
-    memcpy(&signed_interval,&interval,4);gl1_swap(signed_interval);
-    if(!gl1_current || gl1_current->failed)return 0;
+    vk1_swap();
+    if(!render_current || render_current->failed)return 0;
     return 1;
 }
 /*4d7680 SDK state is isolated here; the portable caller owns depth geometry. */
@@ -253,18 +255,18 @@ int game_application_frame_depth_state(GameApplication *a,int enabled){
     if(!p || !p->window_opened )return 0;
     if(!enabled){
 
-        gl1_depth_mode(2);gl1_depth_mask(1);gl1_clear(0x83b9be,0,0xffff);return 1;
+        render_depth_mode(2);render_depth_mask(1);vk1_clear(0x83b9be,0,0xffff);return 1;
     }
 
-    gl1_alpha_blend(0);gl1_alpha_mode(RENDER_ALPHA_ZERO);
-    gl1_fog_mode(0);gl1_cull(0);
+    render_alpha_blend(0);render_alpha_mode(RENDER_ALPHA_ZERO);
+    render_fog_mode(0);render_cull(0);
     /* The SDK's compare-to-bias path stores the comparison bias as depth,
      * leaving the whole viewport at near depth. Clear the original viewport
      * quad through ordinary W writes; world_begin restores normal testing.
      * Exact preservation of preexisting zero-depth pixels remains unproved. */
-    gl1_depth_bias(0);p->screen_mask_active=1;
-    gl1_depth_mode(2);gl1_depth_func(7);gl1_dither(0);gl1_depth_mask(1);
-    gl1_color_mode(RENDER_COLOR_CONSTANT);gl1_constant(0x83b9be);return 1;
+    render_depth_bias(0);p->screen_mask_active=1;
+    render_depth_mode(2);render_depth_func(7);render_depth_mask(1);
+    render_color_mode(RENDER_COLOR_CONSTANT);render_constant(0x83b9be);return 1;
 }
 extern int game_menu_level_surface_flip(GameApplication *);
 /* Opt-in evidence from the actual front buffer. Pixel views are borrowed only
@@ -277,7 +279,7 @@ static void capture_game_frame(GameApplication *a,unsigned buffer){
     p->capture_attempted=1;if(!directory || !*directory)return;
     width=game_memory_read_u32(&a->memory,0x627928);height=game_memory_read_u32(&a->memory,0x62792c);
     if(a->memory.fault || !width || !height || width>16384 || height>16384)goto done;
-    if(!gl1_map_pixels(0,buffer,&view))goto done;
+    if(!vk1_map(0,buffer,&view))goto done;
     locked=1;if(!view.pixels || view.stride<width*2 || view.stride>INT32_MAX)goto done;
     borrowed=SDL_CreateSurfaceFrom((int)width,(int)height,SDL_PIXELFORMAT_RGB565,view.pixels,(int)view.stride);
     if(!borrowed || !(image=SDL_ConvertSurface(borrowed,SDL_PIXELFORMAT_RGB24)))goto done;
@@ -285,7 +287,7 @@ static void capture_game_frame(GameApplication *a,unsigned buffer){
     ok=SDL_SaveBMP(image,path);
 done:
     SDL_DestroySurface(image);SDL_DestroySurface(borrowed);
-    if(locked && !gl1_unmap_pixels())ok=0;
+    if(locked && !vk1_unmap())ok=0;
     game_application_log(a,"native frame capture: %s\n",ok?"saved":"FAILED");
 }/*5189a0: present the active native display lane and capture its front buffer. */
 int game_application_frame_present(GameApplication *a){
@@ -309,22 +311,28 @@ int game_application_glyph_begin(GameApplication *a,GameTextTarget *target,int32
         fprintf(stderr,"native text backend unavailable: fault=%u window=%d locked=%d\n",
             m->fault,p?p->window_opened:0,p?p->text_pixels_locked:0);return 0;
     }
-    gl1_depth_mode(0);gl1_depth_mask(0);
-    if(!gl1_map_pixels(1,1,&info)){fprintf(stderr,"native text backend: LFB lock rejected\n");goto fail;}
+    render_depth_mode(0);render_depth_mask(0);
+    if(!vk1_map(1,1,&info)){fprintf(stderr,"native text backend: LFB lock rejected\n");goto fail;}
     p->text_pixels_locked=1;
     if(!info.pixels || !info.stride || info.stride>INT32_MAX || (info.stride&1) || !height ||
        (uint64_t)info.stride*height>SIZE_MAX){fprintf(stderr,"native text backend: invalid LFB pixels=%p stride=%u height=%u\n",info.pixels,info.stride,height);goto fail;}
     memset(target,0,sizeof(*target));target->pixels=info.pixels;target->pixel_bytes=(size_t)info.stride*height;
-    target->stride=(int32_t)(info.stride/2);target->rgb565=1;*fallback=20;return 1;
+    target->stride=(int32_t)(info.stride/2);target->rgb565=1;
+    if(render_current->vulkan){
+        Vk1Device *v=render_current->vulkan;
+        v->written_range[0]=UINT32_MAX;v->written_range[1]=0;v->track_text=1;
+        target->written_range=v->written_range;
+    }
+    *fallback=20;return 1;
 fail:
-    if(p->text_pixels_locked){gl1_unmap_pixels();p->text_pixels_locked=0;}
-    gl1_depth_mode(2);gl1_depth_func(3);gl1_depth_mask(1);return 0;
+    if(p->text_pixels_locked){vk1_unmap();p->text_pixels_locked=0;}
+    render_depth_mode(2);render_depth_func(3);render_depth_mask(1);return 0;
 }
 int game_application_glyph_end(GameApplication *a){
     PortablePlatform *p=a->platform;int ok;
     if(p && p->text_pixels_locked){
-        ok=gl1_unmap_pixels()!=0;p->text_pixels_locked=0;
-        gl1_depth_mode(2);gl1_depth_func(3);gl1_depth_mask(1);return ok;
+        ok=vk1_unmap()!=0;p->text_pixels_locked=0;
+        render_depth_mode(2);render_depth_func(3);render_depth_mask(1);return ok;
     }
     return !game_memory_read_u32(&a->memory,0x5840f0) && game_menu_accelerated_text_end(a);
 }
@@ -334,17 +342,17 @@ int game_application_palette_quad(GameApplication *a,int32_t left,int32_t top,in
     if(!p || !p->window_opened )return 0;
     for(i=0;i<4;i++)for(k=0;k<3;k++)colors[i][k]=game_memory_read_u8(&a->memory,0x5ad3a8+(uint32_t)color*4+2-k);
     if(a->memory.fault)return 0;
-    gl1_fog_mode(0);gl1_alpha_blend(0);gl1_color_mode(RENDER_COLOR_VERTEX);
-    gl1_depth_mode(2);gl1_depth_func(3);gl1_depth_mask(1);gl1_cull(0);
+    render_fog_mode(0);render_alpha_blend(0);render_color_mode(RENDER_COLOR_VERTEX);
+    render_depth_mode(2);render_depth_func(3);render_depth_mask(1);render_cull(0);
     game_screen_build_quad(vertices,inherited,left,top,right,bottom,colors,0x3f000000);
-    gl1_triangle(vertices,vertices+1,vertices+2);gl1_triangle(vertices,vertices+2,vertices+3);return 1;
+    render_triangle(vertices,vertices+1,vertices+2);render_triangle(vertices,vertices+2,vertices+3);return 1;
 }
 int game_level_screen_palette(GameApplication *a,GameAddress address) {
     PortablePlatform *p=a->platform;uint32_t colors[256];unsigned i;
     if(!p || !p->window_opened )return 0;
     for(i=0;i<256;++i)colors[i]=game_memory_read_u32(&a->memory,address+i*4);
     if(a->memory.fault)return 0;
-    gl1_palette_range(colors,0,255);return game_menu_game_palette(a,colors);
+    render_palette_range(colors,0,255);return game_menu_game_palette(a,colors);
 }
 /*4d9570: the final overlay queue shares the native world renderer. Restore
  *chromakey even when a submission fails, so failure cleanup preserves SDK state. */
@@ -354,7 +362,7 @@ int game_level_frame_004d9570(GameApplication *a){
     if(a->memory.fault)return 0;
     if(!head)return 1;
     if(!p || !p->window_opened )return 0;
-    gl1_chroma_mode(0);ok=game_level_world_render(a,head);gl1_chroma_mode(1);
+    render_chroma_mode(0);ok=game_level_world_render(a,head);render_chroma_mode(1);
     return ok;
 }
 typedef struct LevelImageDraw {GameApplication *app;TextureRecord *texture;int started;} LevelImageDraw;
@@ -368,18 +376,19 @@ static int level_image_tile(void *context,const uint8_t pixels[1024],const GameR
     } else {
         info.small_lod=info.large_lod=record->image.lod;info.aspect=record->image.aspect;
         info.format=record->image.format;info.pixels=record->image.pixels;
-        gl1_upload(record->address,&info);
+        render_upload(record->address,&info);
     }
+    render_ui_tile(record->address);
     if(!draw->started) {
-        gl1_color_mode(RENDER_COLOR_TEXTURE);gl1_alpha_blend(0);
-        gl1_depth_func(7);gl1_depth_mode(2);gl1_depth_mask(1);gl1_filter(0,0);
-        gl1_dither(0);gl1_fog_mode(0);draw->started=1;
+        render_color_mode(RENDER_COLOR_TEXTURE);render_alpha_blend(0);
+        render_depth_func(7);render_depth_mode(2);render_depth_mask(1);render_filter(0,0);
+        render_fog_mode(0);draw->started=1;
     }
     return game_application_surface_texture(a,record) && game_application_surface_polygon(a,vertices,4);
 }
 static int level_image_finish(void *context) {
     (void)context;
-    gl1_filter(1,1);return 1;
+    render_filter(1,1);return 1;
 }
 extern TextureRecord *game_model_ui_tile_texture(GameApplication *);
 static int frame_image_tile(void *context,const uint8_t pixels[1024],const GameRenderVertex vertices[4]){
@@ -388,9 +397,10 @@ static int frame_image_tile(void *context,const uint8_t pixels[1024],const GameR
     if(texture_store_write_indexed(record,pixels,1024,0,0,1)<0 || !game_level_texture_use(draw->app,record->id))return 0;
     info.small_lod=info.large_lod=record->image.lod;info.aspect=record->image.aspect;
     info.format=record->image.format;info.pixels=record->image.pixels;
-    gl1_upload(record->address,&info);
+    render_upload(record->address,&info);
+    render_ui_tile(record->address);
     if(!game_application_surface_texture(draw->app,record))return 0;
-    gl1_triangle(vertices,vertices+1,vertices+2);gl1_triangle(vertices,vertices+2,vertices+3);return 1;
+    render_triangle(vertices,vertices+1,vertices+2);render_triangle(vertices,vertices+2,vertices+3);return 1;
 }
 /*4d8b50: the existing tiled-image algorithm consumes bounded owned bitmap
  * pixels directly. The source/destination may alias; neither is rewritten. */
@@ -408,11 +418,11 @@ int game_level_frame_004d8b50(GameApplication *a,const uint32_t source[4],uint32
     src.left=c[0];src.top=c[1];src.right=c[2];src.bottom=c[3];
     dst.left=c[4];dst.top=c[5];dst.right=c[6];dst.bottom=c[7];
     draw.app=a;draw.texture=game_model_ui_tile_texture(a);draw.started=0;if(!draw.texture)return 0;
-    gl1_alpha_blend(0);gl1_color_mode(RENDER_COLOR_TEXTURE);
-    gl1_depth_func(3);gl1_depth_mode(2);gl1_filter(0,0);gl1_dither(0);gl1_fog_mode(0);
+    render_alpha_blend(0);render_color_mode(RENDER_COLOR_TEXTURE);
+    render_depth_func(3);render_depth_mode(2);render_filter(0,0);render_fog_mode(0);
     {uint32_t bits=game_memory_read_u32(&a->memory,0x574a18);float epsilon;int ok;memcpy(&epsilon,&bits,4);
      ok=!a->memory.fault && game_ui_draw_tiled_image(&image,&src,&dst,oow,epsilon,&ops)==GAME_UI_TILED_IMAGE_OK;
-     if(!ok)gl1_filter(1,1);return ok;}
+     if(!ok)render_filter(1,1);return ok;}
 }
 /*43b0b0: the established native tile algorithm and existing TextureStore own
  * all working pixels. The source snapshot is transient and the scratch texture
@@ -440,8 +450,8 @@ void game_application_ui_shutdown(GameApplication *app) {
     PortablePlatform *p=app->platform;
     if(!p)return;
     game_application_level_graphics_end(app);
-    if(p->renderer_initialized)gl1_shutdown();
-    gl1_current=NULL;p->renderer_initialized=0;
+    if(p->renderer_initialized)render_shutdown();
+    render_current=NULL;p->renderer_initialized=0;
 }
 /*439ce0: ordinary SDK vertices and actual palette bytes. Native DLL pointers
  * stay with the platform owner; no address-ID calling convention adapter. */
@@ -452,9 +462,9 @@ int game_application_render_line(GameApplication *a,const int32_t coordinates[4]
     b=game_memory_read_u8(&a->memory,palette);g=game_memory_read_u8(&a->memory,palette+1);r=game_memory_read_u8(&a->memory,palette+2);
     if(a->memory.fault)return 0;
     game_screen_build_segment(vertices,inherited,coordinates,r,g,b);
-    gl1_dither(0);gl1_alpha_blend(0);gl1_color_mode(RENDER_COLOR_VERTEX);
-    gl1_depth_mode(2);gl1_depth_func(3);gl1_depth_mask(1);
-    gl1_line(&vertices[0],&vertices[1]);return 1;
+    render_alpha_blend(0);render_color_mode(RENDER_COLOR_VERTEX);
+    render_depth_mode(2);render_depth_func(3);render_depth_mask(1);
+    vk1_line(&vertices[0],&vertices[1]);return 1;
 }
 int game_application_palette_point(GameApplication *a,int32_t x,int32_t y,uint8_t color){
     PortablePlatform *p=a->platform;GameRenderVertex inherited={0},vertex;
@@ -463,8 +473,8 @@ int game_application_palette_point(GameApplication *a,int32_t x,int32_t y,uint8_
     game_screen_build_point(&vertex,&inherited,x,y,game_memory_read_u8(&a->memory,palette+2),
         game_memory_read_u8(&a->memory,palette+1),game_memory_read_u8(&a->memory,palette));
     if(a->memory.fault)return 0;
-    gl1_fog_mode(0);gl1_alpha_blend(0);gl1_color_mode(RENDER_COLOR_VERTEX);
-    gl1_depth_mode(2);gl1_depth_func(3);gl1_depth_mask(1);gl1_point(&vertex);return 1;
+    render_fog_mode(0);render_alpha_blend(0);render_color_mode(RENDER_COLOR_VERTEX);
+    render_depth_mode(2);render_depth_func(3);render_depth_mask(1);vk1_point(&vertex);return 1;
 }
 /*Circle's shader is established once, even when all segments are clipped. */
 int game_application_palette_lines(GameApplication *a,const int32_t lines[][4],unsigned count,uint8_t color){
@@ -473,9 +483,9 @@ int game_application_palette_lines(GameApplication *a,const int32_t lines[][4],u
     if(!p || !p->renderer_initialized || count>32 || (count && !lines))return 0;
     r=game_memory_read_u8(&a->memory,palette+2);g=game_memory_read_u8(&a->memory,palette+1);b=game_memory_read_u8(&a->memory,palette);
     if(a->memory.fault)return 0;
-    gl1_fog_mode(0);gl1_alpha_blend(0);gl1_color_mode(RENDER_COLOR_VERTEX);
-    gl1_depth_mode(2);gl1_depth_func(3);gl1_depth_mask(1);
-    for(i=0;i<count;i++){game_screen_build_segment(vertices,inherited,lines[i],r,g,b);gl1_line(vertices,vertices+1);}
+    render_fog_mode(0);render_alpha_blend(0);render_color_mode(RENDER_COLOR_VERTEX);
+    render_depth_mode(2);render_depth_func(3);render_depth_mask(1);
+    for(i=0;i<count;i++){game_screen_build_segment(vertices,inherited,lines[i],r,g,b);vk1_line(vertices,vertices+1);}
     return 1;
 }
 /*The native SDK ABI is isolated here. Device addresses are numbers; the
@@ -484,7 +494,7 @@ int game_application_palette_lines(GameApplication *a,const int32_t lines[][4],u
 static int texture_statistics(void *context,uint32_t output[5]){
     PortablePlatform *p=((GameApplication *)context)->platform;
     if(!p || !p->renderer_initialized )return 0;
-    gl1_stats(output);gl1_reset_stats();return 1;
+    render_stats(output);render_reset_stats();return 1;
 }
 static int texture_upload(void *context,uint32_t address,const uint8_t format[4],GameAddress data,uint32_t bytes){
     GameApplication *a=context;PortablePlatform *p=a->platform;RenderTextureView info;uint8_t *pixels;
@@ -492,15 +502,15 @@ static int texture_upload(void *context,uint32_t address,const uint8_t format[4]
     pixels=scene_projection_storage_borrow_bytes(data,bytes);
     if(!pixels)return 0;
     info.small_lod=format[0];info.large_lod=format[1];info.aspect=format[2];info.format=format[3];info.pixels=pixels;
-    {uint32_t required=gl1_texture_bytes(&info);if(!required || required>bytes)return 0;}
-    gl1_upload(address,&info);return gl1_current && !gl1_current->failed;
+    {uint32_t required=render_texture_bytes(&info);if(!required || required>bytes)return 0;}
+    render_upload(address,&info);return render_current && !render_current->failed;
 }
 static TextureRecord *texture_record(void *context,uint32_t id){return game_model_texture_record(context,id);}
 static int texture_upload_owned(void *context,uint32_t address,const AssetTexture *image){
     PortablePlatform *p=((GameApplication *)context)->platform;RenderTextureView info;uint8_t minimum[8]={0};
     if(!p || !p->renderer_initialized || !image || !image->pixels)return 0;
     info.small_lod=image->lod;info.large_lod=image->lod;info.aspect=image->aspect;info.format=image->format;info.pixels=image->pixels;
-    {uint32_t required=gl1_texture_bytes(&info);
+    {uint32_t required=render_texture_bytes(&info);
      if(required==sizeof(minimum) && image->size<sizeof(minimum)){
         /*The synchronous SDK upload reads its minimum8-byte block. Supply
          *bounded zero padding, without changing the owned logical image. */
@@ -508,10 +518,10 @@ static int texture_upload_owned(void *context,uint32_t address,const AssetTextur
      }else if(!required || required>image->size){
         fprintf(stderr,"native texture upload size failed: width=%u height=%u lod=%u aspect=%u format=%u bytes=%u required=%u\n",
             image->width,image->height,image->lod,image->aspect,image->format,(unsigned)image->size,required);return 0;}}
-    gl1_upload(address,&info);return gl1_current && !gl1_current->failed;
+    render_upload(address,&info);return render_current && !render_current->failed;
 }
-static void texture_release(void *context,uint32_t key){(void)context;gl1_release_texture(key);}
-static void texture_reset(void *context){(void)context;gl1_release_textures();}
+static void texture_release(void *context,uint32_t key){(void)context;render_release_texture(key);}
+static void texture_reset(void *context){(void)context;render_release_textures();}
 static GameRenderTextureServices texture_services(GameApplication *a){
     GameRenderTextureServices s={a,texture_statistics,texture_upload,texture_record,texture_upload_owned,texture_release,texture_reset};return s;
 }
@@ -534,30 +544,30 @@ int game_level_texture_use(GameApplication *a,GameAddress texture){
 int game_application_surface_begin(GameApplication *a){
     PortablePlatform *p=a->platform;
     if(!p || !p->renderer_initialized )return 0;
-    gl1_color_mode(RENDER_COLOR_TEXTURE);gl1_alpha_blend(0);
-    gl1_alpha_mode(RENDER_ALPHA_ZERO);gl1_depth_mode(2);gl1_depth_func(1);gl1_depth_mask(0);
-    gl1_dither(2);gl1_fog_mode(0);gl1_cull(0);return 1;
+    render_color_mode(RENDER_COLOR_TEXTURE);render_alpha_blend(0);
+    render_alpha_mode(RENDER_ALPHA_ZERO);render_depth_mode(2);render_depth_func(1);render_depth_mask(0);
+    render_fog_mode(0);render_cull(0);return 1;
 }
 int game_application_sky_begin(GameApplication *a,const GameSkyFrame *frame){
     if(!a || !a->platform)return 0;
-    return gl1_sky_begin(frame);
+    return render_sky_begin(frame);
 }
 int game_application_sky_end(GameApplication *a){
     if(!a || !a->platform)return 0;
-    return gl1_sky_end();
+    return vk1_sky_end();
 }
 int game_application_remote_sky(GameApplication *a,const GameRemoteSkyFrame *frame){
     if(!a || !a->platform)return 0;
-    return gl1_remote_sky(frame);
+    return vk1_remote_sky(frame);
 }
 int game_application_surface_clamp(GameApplication *a,int enabled){
     PortablePlatform *p=a->platform;if(!p || !p->renderer_initialized )return 0;
-    gl1_clamp((uint32_t)enabled,(uint32_t)enabled);return 1;
+    render_clamp((uint32_t)enabled,(uint32_t)enabled);return 1;
 }
 int game_application_surface_texture(GameApplication *a,const TextureRecord *texture){
     PortablePlatform *p=a->platform;
     if(!p || !p->renderer_initialized || !texture || !texture->image.pixels)return 0;
-    gl1_source(texture->address);return 1;
+    render_source(texture->address);return 1;
 }
 int game_application_surface_polygon(GameApplication *a,const GameRenderVertex *vertices,unsigned count){
     PortablePlatform *p=a->platform;GameRenderVertex mask[32];float y[32];uint8_t triangles[30][3];unsigned i,n;
@@ -569,8 +579,22 @@ int game_application_surface_polygon(GameApplication *a,const GameRenderVertex *
         vertices=mask;
     }
     for(i=0;i<count;++i)y[i]=vertices[i].y;n=game_screen_polygon_triangles(y,count,triangles);
-    for(i=0;i<n;++i)gl1_triangle(vertices+triangles[i][0],vertices+triangles[i][1],vertices+triangles[i][2]);
+    if(render_current && render_current->vulkan && !render_current->sky_active){
+        if(!render_draw_ready())return 0;
+        return vk1_polygon(vertices,count,triangles,n);
+    }
+    for(i=0;i<n;++i)render_triangle(vertices+triangles[i][0],vertices+triangles[i][1],vertices+triangles[i][2]);
     return 1;
+}
+int game_application_surface_motion_polygon(GameApplication *a,const GameRenderVertex *v,unsigned count,const uint32_t *references){
+    int result;
+    if(render_current && render_current->vulkan && render_current->world_depth_capture){
+        render_current->motion_vertices=v;render_current->motion_references=references;render_current->motion_count=count;
+        result=game_application_surface_polygon(a,v,count);
+        render_current->motion_vertices=NULL;render_current->motion_references=NULL;render_current->motion_count=0;
+        return result;
+    }
+    (void)references;return game_application_surface_polygon(a,v,count);
 }
 int game_application_texture_update(GameApplication *a,const TextureRecord *texture){
     PortablePlatform *p=a->platform;RenderTextureView info;
@@ -578,66 +602,151 @@ int game_application_texture_update(GameApplication *a,const TextureRecord *text
        !texture->image.pixels || !(texture->flags&0x80000000u))return 0;
     info.small_lod=info.large_lod=texture->image.lod;info.aspect=texture->image.aspect;
     info.format=texture->image.format;info.pixels=texture->image.pixels;
-    gl1_upload(texture->address,&info);return 1;
+    render_upload(texture->address,&info);return 1;
 }
 int game_application_scene_polygon_begin(GameApplication *a,int textured){
     PortablePlatform *p=a->platform;
     if(!p || !p->renderer_initialized )return 0;
     if(textured){
 
-        gl1_color_mode(RENDER_COLOR_TEXTURE);gl1_dither(0);
+        render_color_mode(RENDER_COLOR_TEXTURE);
     }else{
 
-        gl1_constant(0x7f000000);gl1_alpha_mode(RENDER_ALPHA_CONSTANT);
-        gl1_color_mode(RENDER_COLOR_VERTEX);gl1_cull(0);
+        render_constant(0x7f000000);render_alpha_mode(RENDER_ALPHA_CONSTANT);
+        render_color_mode(RENDER_COLOR_VERTEX);render_cull(0);
     }
-    gl1_fog_mode(0);gl1_alpha_blend(0);gl1_depth_mode(2);gl1_depth_func(3);return 1;
+    render_fog_mode(0);render_alpha_blend(0);render_depth_mode(2);render_depth_func(3);return 1;
 }
 int game_application_scene_translucency(GameApplication *a,int enabled){
     PortablePlatform *p=a->platform;
     if(!p || !p->renderer_initialized )return 0;
-    gl1_alpha_blend(enabled);gl1_depth_mask(enabled?0:1);return 1;
+    render_alpha_blend(enabled);render_depth_mask(enabled?0:1);return 1;
+}
+/* Run while the loading page is still presented. No world ticks, synthetic
+ * input or fake temporal history: only resources used by the first tank view. */
+int game_application_renderer_warmup(GameApplication *a){
+    RenderDevice *g=render_current;Vk1Device *n;VulkanDevice *v;uint32_t output[2];
+    const float clear[4]={0,0,0,1};Uint64 started=SDL_GetTicksNS();int temporal;
+    if(!g || g->application!=a || !render_ready() || !(n=g->vulkan))return 0;
+    v=vulkan_menu_device(n->menu);temporal=game_display_temporal_output(a,output);
+    for(unsigned i=0;i<2;i++)if(!vulkan_draw_warmup(n->frame+i,1))return 0;
+    if(temporal){
+        uint32_t width=g->width,height=g->height;
+        uint32_t ow=game_display_temporal_native(a)?width:output[0],oh=game_display_temporal_native(a)?height:output[1];
+        if(!n->upscaler){
+            n->upscaler=fsr3_upscaler_open(v,width,height,ow,oh);if(!n->upscaler)return 0;
+            n->fsr_context_output[0]=ow;n->fsr_context_output[1]=oh;n->fsr_reset=1;
+        }
+        if(!n->temporal.device && !vulkan_temporal_open(&n->temporal,v,width,height))return 0;
+        for(unsigned i=0;i<2;i++){
+            VulkanDraw *d=n->output+i;
+            if(!d->device && (!vulkan_draw_open(d,v,output[0],output[1]) || !vulkan_draw_begin(d,clear) || !vulkan_draw_finish(d,NULL,0)))return 0;
+            d->material.extent[0]=(float)width;d->material.extent[1]=(float)height;
+            if(!vulkan_draw_warmup(d,0))return 0;
+        }
+    }
+    if(!vulkan_queue_drain(v))return 0;
+    vulkan_device_cache_save(v);
+    {char message[128];snprintf(message,sizeof(message),"native renderer warmup: %.2f ms; temporal=%d\n",(SDL_GetTicksNS()-started)/1000000.0,temporal);
+     game_application_log(a,"%s",message);}
+    return !a->memory.fault;
+}
+int game_application_scene_depth(GameApplication *a,int enabled){
+    if(!render_current || render_current->application!=a || !render_ready())return 0;
+    if(enabled && render_current->vulkan){
+        Vk1Device *n=render_current->vulkan;float projection[5],view[12],jitter[2]={0,0};unsigned i;
+        Uint64 view_time=SDL_GetTicksNS();
+        if(n->observe){n->scene_start_ns=view_time;if(n->frame_start && view_time>=n->frame_start)n->prepare_cost_ns+=view_time-n->frame_start;}
+        uint32_t crop[4]={0,0,render_current->width,render_current->height};
+        uint32_t output[2];int requested=game_display_temporal_output(a,output);
+        static const GameAddress fields[5]={0x6290c8,0x6290cc,0x6290f0,0x6290f4,0x574cb0};
+        uint32_t camera=game_memory_read_u32(&a->memory,0x58f890),mode=game_memory_read_u32(&a->memory,0x604760);
+        for(i=0;i<5;i++){uint32_t bits=game_memory_read_u32(&a->memory,fields[i]);memcpy(projection+i,&bits,4);}
+        for(i=0;i<12;i++){uint32_t bits=game_memory_read_u32(&a->memory,0x5cedf0+i*4);memcpy(view+i,&bits,4);}
+        if(a->memory.fault)return 0;
+        /* Half the4096-unit spatial cell is a conservative single-frame jump.
+         * Check elapsed time before resolving any geometry or sky samples. */
+        n->history_cut_reasons=render_motion_camera(&n->history_pose,n->frames+1,view_time,view,2048);
+        if(n->history_cut_reasons){
+            vk1_history_reset(n);n->fsr_reset=1;n->fsr_time=0;
+            if(n->history_cut_reasons&RENDER_CAMERA_INVALID)return 0;
+            if(n->history_cut_reasons&~RENDER_CAMERA_INITIAL)n->history_camera_cuts++;
+        }
+        if(!output[0] || !output[1]){
+            output[0]=n->fsr_output[0]?n->fsr_output[0]:render_current->width;
+            output[1]=n->fsr_output[1]?n->fsr_output[1]:render_current->height;
+        }
+        if(requested!=n->fsr_requested || memcmp(output,n->fsr_output,sizeof(output))){vk1_history_reset(n);n->fsr_reset=1;n->fsr_time=0;}
+        n->fsr_requested=requested;memcpy(n->fsr_output,output,sizeof(output));
+        if(n->composed[render_current->back] && !vk1_flush(vk1_back(),0))return 0;
+        n->composed[render_current->back]=0;
+        n->spatial_view=!requested && game_display_antialias_samples(a)==1;
+        n->fsr_monitor=(n->fsr_requested || n->spatial_view) && mode==7;
+        if(n->fsr_monitor){
+            uint32_t left=game_memory_read_u32(&a->memory,0x6025e0),top=game_memory_read_u32(&a->memory,0x6025e4);
+            uint32_t right=game_memory_read_u32(&a->memory,0x6025e8),bottom=game_memory_read_u32(&a->memory,0x6025ec);
+            if(a->memory.fault || right<=left || bottom<=top || right>render_current->width || bottom>render_current->height)return 0;
+            crop[0]=left;crop[1]=top;crop[2]=right-left;crop[3]=bottom-top;
+        }
+        if(camera!=n->history_camera || mode!=n->history_mode || memcmp(projection,n->history_projection,sizeof(projection)) || memcmp(crop,n->fsr_crop,sizeof(crop))){vk1_history_reset(n);n->fsr_reset=1;}
+        n->history_camera=camera;n->history_mode=mode;memcpy(n->history_projection,projection,sizeof(projection));
+        memcpy(n->fsr_crop,crop,sizeof(crop));
+        /* Subtracting the crop origin centers the actual monitor camera.
+         * Previous-minus-current pixel vectors are translation invariant. */
+        n->fsr_view=n->fsr_requested && fabsf(projection[0]-(crop[0]+crop[2]*.5f))<.01f && fabsf(projection[1]-(crop[1]+crop[3]*.5f))<.01f;
+        n->spatial_view=n->spatial_view && fabsf(projection[0]-(crop[0]+crop[2]*.5f))<.01f && fabsf(projection[1]-(crop[1]+crop[3]*.5f))<.01f;
+        if(n->fsr_monitor && !n->fsr_view && !n->spatial_view)return 0;
+        if(!n->fsr_view){n->fsr_reset=1;n->fsr_time=0;}
+        if(n->fsr_view)render_motion_jitter(n->frames,fsr3_upscaler_jitter_phases(crop[2],game_display_temporal_native(a)?crop[2]:(uint32_t)(((uint64_t)crop[2]*output[0]+render_current->width-1)/render_current->width)),jitter);
+        else
+        if(n->jitter_enabled)render_motion_jitter(n->frames,8,jitter);
+        /* Terrain and model near clipping both use z=10. The infinite depth
+         * encoding does not remove their existing finite visibility limits. */
+        if(!vulkan_draw_projection(vk1_back(),10,projection[4],jitter[0],jitter[1]))return 0;
+        if(!vk1_ready_draw() || !vulkan_draw_reset_reciprocal_depth(vk1_back()))return 0;
+    }
+    if(!enabled && render_current->world_depth_capture && render_current->vulkan){
+        Vk1Device *n=render_current->vulkan;
+        if(n->observe && n->scene_start_ns)n->scene_cost_ns+=SDL_GetTicksNS()-n->scene_start_ns;
+        if(!vk1_scene_complete())return 0;
+    }
+    render_current->world_depth_capture=enabled!=0;return 1;
 }
 int game_application_world_begin(GameApplication *a){
     PortablePlatform *p=a->platform;
     if(!p || !p->renderer_initialized )return 0;
     p->screen_mask_active=0;
-    gl1_color_mode(RENDER_COLOR_INVERSE_TEXTURE);gl1_alpha_mode(RENDER_ALPHA_TEXTURE);
-    gl1_alpha_blend(1);gl1_depth_mode(2);gl1_depth_func(1);gl1_depth_mask(1);gl1_dither(2);gl1_cull(0);
-    gl1_level_fog(1);
+    render_color_mode(RENDER_COLOR_INVERSE_TEXTURE);render_alpha_mode(RENDER_ALPHA_TEXTURE);
+    render_alpha_blend(1);render_depth_mode(2);render_depth_func(1);render_depth_mask(1);render_cull(0);
+    render_level_fog(1);
     return 1;
-}
-void game_application_world_antialias(GameApplication *a,int enabled){
-    Gl1Device *g=gl1_current;
-    if(!g || g->application!=a || !gl1_ready())return;
-    if(enabled && g->aa_samples)glEnable(GL_MULTISAMPLE);else glDisable(GL_MULTISAMPLE);
 }
 int game_application_world_state(GameApplication *a,WorldRenderState kind,int value){
     PortablePlatform *p=a->platform;if(!p || !p->renderer_initialized)return 0;
     switch(kind){
     case WORLD_ALPHA_FADE:
 
-        gl1_alpha_mode(value?RENDER_ALPHA_VERTEX:RENDER_ALPHA_TEXTURE);gl1_alpha_test(value?2:7);return 1;
-    case WORLD_ALPHA_TEST:gl1_alpha_test((uint32_t)value);return 1;
-    case WORLD_DEPTH_BIAS:gl1_depth_bias(value);return 1;
-    case WORLD_TEXTURE_FILTER:gl1_filter(value?1:0,value?1:0);return 1;
-    case WORLD_DEPTH_WRITE:gl1_depth_mask(value?1:0);return 1;
+        render_alpha_mode(value?RENDER_ALPHA_VERTEX:RENDER_ALPHA_TEXTURE);render_alpha_test(value?2:7);return 1;
+    case WORLD_ALPHA_TEST:render_alpha_test((uint32_t)value);return 1;
+    case WORLD_DEPTH_BIAS:render_depth_bias(value);return 1;
+    case WORLD_TEXTURE_FILTER:render_filter(value?1:0,value?1:0);return 1;
+    case WORLD_DEPTH_WRITE:render_depth_mask(value?1:0);return 1;
     }return 0;
 }
 int game_application_world_palette(GameApplication *a,const uint32_t *colors,unsigned first,unsigned last,int full){
     PortablePlatform *p=a->platform;
     if(!p || !p->renderer_initialized || !colors || first>last || last>255)return 0;
-    if(full){gl1_palette_range(colors,0,255);}
-    else{gl1_palette_range(colors,first,last);}return 1;
+    if(full){render_palette_range(colors,0,255);}
+    else{render_palette_range(colors,first,last);}return 1;
 }
 int game_application_world_ncc(GameApplication *a,const uint8_t table[112]){
     PortablePlatform *p=a->platform;
     if(!p || !p->renderer_initialized || !table)return 0;
-    gl1_ncc_palette(table);return 1;
+    render_ncc_palette(table);return 1;
 }
 int game_application_world_point(GameApplication *a,const GameRenderVertex *vertex){
     PortablePlatform *p=a->platform;if(!p || !p->renderer_initialized || !vertex)return 0;
-    return gl1_world_point(vertex);
+    return render_world_point(vertex);
 }
 int game_application_render_texture(GameApplication *a,GameAddress id){
     const TextureRecord *record=game_model_texture(a,id);PortablePlatform *p=a->platform;
@@ -649,21 +758,21 @@ int game_application_render_texture(GameApplication *a,GameAddress id){
     info.small_lod=format[0];info.large_lod=format[1];info.aspect=format[2];info.format=format[3];
     info.pixels=scene_projection_storage_borrow_bytes(pixels,size);
     if(a->memory.fault || !size || !info.pixels)return 0;
-    gl1_source(game_memory_read_u32(&a->memory,id+8));return !a->memory.fault;
+    render_source(game_memory_read_u32(&a->memory,id+8));return !a->memory.fault;
 }
 int game_application_projected_begin(GameApplication *a,ProjectedQueueKind kind){
     PortablePlatform *p=a->platform;
     if((unsigned)kind>=3 || !p || !p->renderer_initialized )return 0;
-    gl1_fog_mode(0);gl1_alpha_blend(1);
-    if(kind!=PROJECTED_TEXTURED)gl1_constant(kind==PROJECTED_ALPHA?UINT32_MAX:0);
-    gl1_alpha_mode(RENDER_ALPHA_VERTEX);gl1_color_mode(kind==PROJECTED_TEXTURED?RENDER_COLOR_TEXTURE:RENDER_COLOR_CONSTANT);
-    gl1_depth_mode(2);gl1_depth_func(3);gl1_depth_mask(0);gl1_cull(0);
-    if(kind==PROJECTED_TEXTURED)gl1_filter(0,0);gl1_depth_bias(-100);return 1;
+    render_fog_mode(0);render_alpha_blend(1);
+    if(kind!=PROJECTED_TEXTURED)render_constant(kind==PROJECTED_ALPHA?UINT32_MAX:0);
+    render_alpha_mode(RENDER_ALPHA_VERTEX);render_color_mode(kind==PROJECTED_TEXTURED?RENDER_COLOR_TEXTURE:RENDER_COLOR_CONSTANT);
+    render_depth_mode(2);render_depth_func(3);render_depth_mask(0);render_cull(0);
+    if(kind==PROJECTED_TEXTURED)render_filter(0,0);render_depth_bias(-100);return 1;
 }
 int game_application_projected_end(GameApplication *a,ProjectedQueueKind kind){
     PortablePlatform *p=a->platform;
     if((unsigned)kind>=3 || !p || !p->renderer_initialized )return 0;
-    if(kind==PROJECTED_TEXTURED)gl1_filter(1,1);gl1_depth_bias(0);return 1;
+    if(kind==PROJECTED_TEXTURED)render_filter(1,1);render_depth_bias(0);return 1;
 }
 
 /* Actual 00506210/00506c30 callbacks and 00506640 resource/bootstrap chain.
@@ -837,7 +946,8 @@ static int configuration_begin(GameApplication *app){
     return p->configuration_ready;
 }
 int game_application_platform_start(GameApplication *app,const char *executable) {
-    const char *stage="platform allocation",*base=SDL_GetBasePath(),*directory=SDL_getenv("UPRISING_USER_DIRECTORY");
+    const char *stage="platform allocation",*base=SDL_getenv("UPRISING_ASSET_DIRECTORY"),*directory=SDL_getenv("UPRISING_USER_DIRECTORY");
+    if(!base || !*base)base=SDL_GetBasePath();
 #ifdef __APPLE__
     char home_directory[4128];
 #endif

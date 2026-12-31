@@ -6,10 +6,6 @@ A behavior-focused reconstruction of **Uprising: Join or Die**, the 1997 game
 by Cyclone Studios. Game data is included alongside the source; original game
 content and third-party components retain their separate ownership and terms.
 
-The game uses Vulkan throughout, with optional FSR 3.1 temporal
-upscaling. Download the **runtime-...** CI artifact for your platform; it launches
-normally, without flags. See [Graphics](docs/FSR3.md) for current validation limits.
-
 The game runs ordinary C with native rendering, without CPU/x87 emulation,
 generated instruction execution, Glide or loading the original executable.
 Recovered IDs and bounded legacy layouts remain where they preserve behavior;

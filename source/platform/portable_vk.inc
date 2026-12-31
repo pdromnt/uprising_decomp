@@ -22,12 +22,14 @@ typedef struct Vk1Device {
     uint32_t history_camera,history_mode;
     float history_projection[5];
     int jitter_enabled;
+    uint32_t stationary_frames;
     uint64_t motion_samples,motion_valid;
     uint64_t motion_clipped;
     VulkanDraw output[2];int composed[2],fsr_requested,fsr_view,fsr_reset;
     Uint64 fsr_time;uint64_t fsr_frames,fsr_resets;
     uint32_t fsr_crop[4];int fsr_monitor;uint64_t fsr_monitor_frames;
     uint32_t fsr_output[2],fsr_context_output[2];
+    uint32_t render_scale;
     VulkanTemporal temporal;int spatial_view;
     /* Renderer-thread scratch, reused per polygon. Large local arrays caused
      * a stack-growth probe on every polygon, including the GL comparator. */
@@ -62,20 +64,59 @@ static int vk1_flush_all(void){
     for(i=0;i<2;i++)if(!vk1_flush(n->frame+i,0) || !vk1_flush(n->output+i,0))return 0;
     return 1;
 }
+static uint32_t vk1_desired_scale(const uint32_t output[2],int requested){
+    uint32_t sx,sy,s;
+    if(!requested || !output[0] || !output[1])return 1u;
+    sx=output[0]/640u;sy=output[1]/480u;s=sx<sy?sx:sy;
+    if(s<1u)s=1u;
+    if(s>3u)s=3u;
+    return s;
+}
+static int vk1_ensure_scale(Vk1Device *n,uint32_t scale){
+    RenderDevice *g=render_current;const float clear[4]={0,0,0,0};unsigned i;
+    if(!scale)scale=1u;
+    if(n->render_scale==scale)return 1;
+    if(!vk1_flush_all())return 0;
+    for(i=0;i<2;i++){
+        if(!vulkan_draw_resize(n->frame+i,g->width*scale,g->height*scale) ||
+           !vulkan_draw_begin(n->frame+i,clear) || !vulkan_draw_finish(n->frame+i,NULL,0))return 0;
+        n->frame[i].material.extent[0]=(float)g->width;n->frame[i].material.extent[1]=(float)g->height;
+        n->frame[i].render_scale=scale;
+    }
+    n->render_scale=scale;n->fsr_reset=1;vk1_history_reset(n);
+    return 1;
+}
+static int vk1_readback_logical(VulkanDraw *d,uint8_t *rgba){
+    RenderDevice *g=render_current;uint8_t *full;unsigned x,y;
+    if(d->width==g->width && d->height==g->height)
+        return vulkan_draw_readback(d,rgba,(size_t)g->width*g->height*4);
+    full=malloc((size_t)d->width*d->height*4);if(!full)return 0;
+    if(!vulkan_draw_readback(d,full,(size_t)d->width*d->height*4)){free(full);return 0;}
+    for(y=0;y<g->height;y++){
+        unsigned sy=(unsigned)((uint64_t)y*d->height/g->height);
+        for(x=0;x<g->width;x++){
+            unsigned sx=(unsigned)((uint64_t)x*d->width/g->width);
+            memcpy(rgba+((size_t)y*g->width+x)*4,full+((size_t)sy*d->width+sx)*4,4);
+        }
+    }
+    free(full);return 1;
+}
 static int vk1_scene_complete(void){
     RenderDevice *g=render_current;Vk1Device *n=g->vulkan;VulkanDraw *scene=n->frame+g->back,*target=n->output+g->back;
     VulkanDevice *v=vulkan_menu_device(n->menu);VkCommandBuffer command;const VulkanImage *image;
     const float clear[4]={0,0,0,1};float focal,fov,elapsed;Uint64 now;
-    uint32_t width=n->fsr_crop[2],height=n->fsr_crop[3];const VulkanImage *color,*depth,*motion;
-    uint32_t output_width=(uint32_t)(((uint64_t)width*n->fsr_output[0]+g->width-1)/g->width);
-    uint32_t output_height=(uint32_t)(((uint64_t)height*n->fsr_output[1]+g->height-1)/g->height);
+    uint32_t scale=n->render_scale?n->render_scale:1u;
+    uint32_t rx=n->fsr_crop[0]*scale,ry=n->fsr_crop[1]*scale;
+    uint32_t width=n->fsr_crop[2]*scale,height=n->fsr_crop[3]*scale;const VulkanImage *color,*depth,*motion;
+    uint32_t output_width=(uint32_t)(((uint64_t)n->fsr_crop[2]*n->fsr_output[0]+g->width-1)/g->width);
+    uint32_t output_height=(uint32_t)(((uint64_t)n->fsr_crop[3]*n->fsr_output[1]+g->height-1)/g->height);
     if(!n->fsr_view){
         if(!n->fsr_requested && n->upscaler){fsr3_upscaler_close(n->upscaler);n->upscaler=NULL;vulkan_temporal_close(&n->temporal);}
     }
     if(!n->fsr_view && !n->spatial_view){if(!n->fsr_requested)vulkan_temporal_close(&n->temporal);return 1;}
     focal=n->history_projection[2]*n->history_projection[3]*n->history_projection[4];
     if(!isfinite(focal) || focal<=0)return 0;
-    fov=2*atanf((float)height/(2*focal));
+    fov=2*atanf((float)n->fsr_crop[3]/(2*focal));
     if(!isfinite(fov) || fov<=0 || fov>=3.14159265f)return 0;
     if(game_display_temporal_native(g->application)){output_width=width;output_height=height;}
     if(n->upscaler && (n->temporal.width!=width || n->temporal.height!=height || n->fsr_context_output[0]!=output_width || n->fsr_context_output[1]!=output_height)){
@@ -104,10 +145,10 @@ static int vk1_scene_complete(void){
     color=&scene->scene;depth=&scene->reciprocal_depth;motion=&scene->motion;
     if(n->spatial_view){
         if(!vulkan_temporal_antialias(&n->temporal,command,color,&scene->color,&target->color,
-            n->fsr_crop[0],n->fsr_crop[1],target->width,target->height))goto command_fail;
+            rx,ry,target->width,target->height))goto command_fail;
     }else{
     if(n->fsr_monitor){
-        if(!vulkan_temporal_crop(&n->temporal,command,color,depth,motion,n->fsr_crop[0],n->fsr_crop[1],g->width,g->height))goto command_fail;
+        if(!vulkan_temporal_crop(&n->temporal,command,color,depth,motion,rx,ry,scene->width,scene->height))goto command_fail;
         color=n->temporal.cropped;depth=n->temporal.cropped+1;motion=n->temporal.cropped+2;
     }
     if(!vulkan_temporal_record(&n->temporal,command,motion))goto command_fail;
@@ -115,7 +156,7 @@ static int vk1_scene_complete(void){
         &n->temporal.coverage_history[n->temporal.coverage_index],
         scene->scene_jitter[0],scene->scene_jitter[1],elapsed,10,fov,n->fsr_reset,game_display_sharpness(g->application));
     if(!image || !vulkan_temporal_compose(&n->temporal,command,image,&scene->scene,&scene->color,&target->color,
-        n->fsr_crop[0],n->fsr_crop[1],target->width,target->height))goto command_fail;
+        rx,ry,target->width,target->height))goto command_fail;
     }
     if(!vulkan_command_submit(v,command,VK_NULL_HANDLE,VK_NULL_HANDLE))return 0;
     if(n->observe)n->fsr_cost_ns+=SDL_GetTicksNS()-now;
@@ -145,8 +186,14 @@ static int vk1_open(SDL_Window *window,VulkanMenu *menu){
     g->width=640;g->height=480;g->front=0;g->back=1;
     g->lfb=malloc((size_t)g->width*g->height*2);g->rgba=malloc((size_t)g->width*g->height*4);
     if(!g->lfb || !g->rgba)goto fail;
-    for(i=0;i<2;i++)if(!vulkan_draw_open(g->vulkan->frame+i,vulkan_menu_device(menu),g->width,g->height) ||
-       !vulkan_draw_begin(g->vulkan->frame+i,clear) || !vulkan_draw_finish(g->vulkan->frame+i,NULL,0))goto fail;
+    {uint32_t output[2]={0,0};int requested=game_display_temporal_output(g->application,output);
+    uint32_t scale=vk1_desired_scale(output,requested);g->vulkan->render_scale=scale;
+    for(i=0;i<2;i++){
+        if(!vulkan_draw_open(g->vulkan->frame+i,vulkan_menu_device(menu),g->width*scale,g->height*scale) ||
+           !vulkan_draw_begin(g->vulkan->frame+i,clear) || !vulkan_draw_finish(g->vulkan->frame+i,NULL,0))goto fail;
+        g->vulkan->frame[i].material.extent[0]=(float)g->width;g->vulkan->frame[i].material.extent[1]=(float)g->height;
+        g->vulkan->frame[i].render_scale=scale;
+    }}
     g->palette_generation=1;g->min_filter=g->mag_filter=RENDER_SAMPLE_LINEAR;g->wrap_s=g->wrap_t=RENDER_WRAP_REPEAT;
     g->constant[0]=g->constant[1]=g->constant[2]=g->constant[3]=1;g->alpha_function=7;
     g->native_depth_write=1;g->native_depth_func=1;g->native_blend=g->native_fog=0;
@@ -220,7 +267,7 @@ static void vk1_refresh(RenderTexture *texture){
     if(!t){t=calloc(1,sizeof(*t));if(!t){render_fail("Vulkan texture owner");return;}texture->vulkan_texture=t;}
     if(t->image.image && (t->width!=texture->width || t->height!=texture->height))vulkan_draw_texture_destroy(owner,t);
     if(!t->image.image){
-        if(!vulkan_draw_texture_create(owner,t,g->rgba,texture->width,texture->height,1,1)){render_fail("Vulkan texture creation");return;}
+        if(!vulkan_draw_texture_create_mipmapped(owner,t,g->rgba,texture->width,texture->height,1,1)){render_fail("Vulkan texture creation");return;}
     }else if(!vulkan_draw_texture_update(owner,t,g->rgba,(size_t)texture->width*texture->height*4)){render_fail("Vulkan texture update");return;}
     {
         /* Upload heaps may be write-combined: reading them for every palette
@@ -271,6 +318,12 @@ static VulkanDrawVertex vk1_vertex(const GameRenderVertex *v){
         if(at>=begin && (at-begin)%sizeof(*v)==0 && (at-begin)/sizeof(*v)<g->motion_count){
             unsigned i=(unsigned)((at-begin)/sizeof(*v));
             Vk1Device *n=g->vulkan;uint32_t reference=g->motion_references[i];
+            RenderMotionSource src={0};
+            /* Use the unsnapped projected position matching render_motion_resolve
+             * so Glide's 1/16-px snap never injects fake stationary motion vectors. */
+            if(vk1_motion_source(NULL,reference,&src) && isfinite(src.current[0]) && isfinite(src.current[1])){
+                out.position[0]=src.current[0];out.position[1]=src.current[1];
+            }
             n->motion_samples++;
             if(render_motion_resolve(&n->history,n->frames+1,reference,vk1_motion_source,NULL,out.previous)){
                 n->motion_valid++;if(render_arena_motion_clip(reference))n->motion_clipped++;
@@ -348,8 +401,11 @@ static void vk1_line(const GameRenderVertex *a,const GameRenderVertex *b){
 }
 static void vk1_clear(uint32_t color,uint32_t alpha,uint32_t depth){
     RenderDevice *g=render_current;VulkanDraw *d;float clear[4]={((color>>16)&255)/255.0f,((color>>8)&255)/255.0f,(color&255)/255.0f,(alpha&255)/255.0f};
+    uint32_t output[2]={0,0};int requested=game_display_temporal_output(g->application,output);
     if(g->vulkan->composed[g->back] && !vk1_flush(vk1_back(),0))return;
-    g->vulkan->composed[g->back]=0;d=vk1_back();
+    g->vulkan->composed[g->back]=0;
+    if(!vk1_ensure_scale(g->vulkan,vk1_desired_scale(output,requested))){render_fail("Vulkan scene scale resize");return;}
+    d=vk1_back();
     g->vulkan->glyphs[g->back].x=g->vulkan->glyphs[g->back].y=g->vulkan->glyphs[g->back].row_height=g->vulkan->glyphs[g->back].height=0;
     g->vulkan->glyphs[g->back].dirty=0;
     d->recording=0;d->clear_depth=(depth&65535)/65535.0f;if(!vulkan_draw_begin(d,clear))render_fail("Vulkan clear");
@@ -392,7 +448,7 @@ static int vk1_map(int write,unsigned buffer,RenderPixelView *info){
     else{
         VulkanDraw *shown=vk1_target(buffer?g->back:g->front);
         if(shown!=d && (!vk1_flush(shown,0) || !vk1_flush(d,0) || !vulkan_draw_blit_color(d,&shown->color,shown->width,shown->height)))return 0;
-        if(!vk1_flush(d,0) || !vulkan_draw_readback(d,g->rgba,(size_t)g->width*g->height*4))return 0;
+        if(!vk1_flush(d,0) || !vk1_readback_logical(d,g->rgba))return 0;
         for(i=0;i<g->width*g->height;i++){const uint8_t *p=g->rgba+i*4;g->lfb[i]=(uint16_t)((p[0]>>3)<<11|(p[1]>>2)<<5|(p[2]>>3));}
     }
     g->vulkan->scratch_clean=0;
@@ -516,7 +572,7 @@ static int vk1_sky_end(void){
     }
     if(g->sky_triangles && g->fog_pending){
         int row=(int)floorf(fminf((float)g->height-3,fmaxf(1,g->sky_horizon-142)));unsigned x,y;uint64_t sum[3]={0},count=0;
-        if(!vk1_flush(d,0) || !vulkan_draw_readback(d,g->rgba,(size_t)g->width*g->height*4))return 0;
+        if(!vk1_flush(d,0) || !vk1_readback_logical(d,g->rgba))return 0;
         for(y=0;y<3;y++)for(x=0;x<g->width;x++){
             const uint8_t *p=g->rgba+((size_t)(row+(int)y)*g->width+x)*4;
             if((p[0]==0x83 && p[1]==0xb9 && p[2]==0xbe) || (p[0]<80 && p[1]>220 && p[2]<80))continue;
@@ -534,7 +590,7 @@ static int vk1_sky_end(void){
 static int vk1_remote_read(const int32_t bounds[4]){
     RenderDevice *g=render_current;unsigned width=(unsigned)(bounds[2]-bounds[0]),height=(unsigned)(bounds[3]-bounds[1]),x,y;
     uint8_t *pixels=malloc((size_t)width*height*3);if(!pixels)return 0;
-    if(!vk1_flush(vk1_back(),0) || !vulkan_draw_readback(vk1_back(),g->rgba,(size_t)g->width*g->height*4)){free(pixels);return 0;}
+    if(!vk1_flush(vk1_back(),0) || !vk1_readback_logical(vk1_back(),g->rgba)){free(pixels);return 0;}
     for(y=0;y<height;y++)for(x=0;x<width;x++)memcpy(pixels+((size_t)y*width+x)*3,g->rgba+((size_t)(bounds[3]-1-(int)y)*g->width+bounds[0]+x)*4,3);
     memcpy(g->rgba,pixels,(size_t)width*height*3);free(pixels);return 1;
 }

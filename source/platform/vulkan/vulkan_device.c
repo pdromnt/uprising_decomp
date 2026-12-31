@@ -178,6 +178,8 @@ int vulkan_device_open(VulkanDevice *v,SDL_Window *window,int validation){
         q.queueFamilyIndex=v->family;q.queueCount=1;q.pQueuePriorities=&priority;
         d.queueCreateInfoCount=1;d.pQueueCreateInfos=&q;d.enabledExtensionCount=extension_count;d.ppEnabledExtensionNames=device_extensions;d.pNext=&enabled;
         core.independentBlend=VK_TRUE;d.pEnabledFeatures=&core;
+        core.samplerAnisotropy=f.features.samplerAnisotropy;
+        v->anisotropy_supported=core.samplerAnisotropy!=VK_FALSE;
         core.shaderStorageImageExtendedFormats=f.features.shaderStorageImageExtendedFormats;
         core.shaderStorageImageWriteWithoutFormat=f.features.shaderStorageImageWriteWithoutFormat;
         core.shaderStorageImageReadWithoutFormat=f.features.shaderStorageImageReadWithoutFormat;
@@ -243,26 +245,33 @@ static int buffer_transfer(VulkanDevice *v,VulkanBuffer *b,void *data,size_t siz
 }
 int vulkan_buffer_write(VulkanDevice *v,VulkanBuffer *b,const void *data,size_t size){return buffer_transfer(v,b,(void *)data,size,1);}
 int vulkan_buffer_read(VulkanDevice *v,VulkanBuffer *b,void *data,size_t size){return buffer_transfer(v,b,data,size,0);}
-int vulkan_image_create(VulkanDevice *v,VulkanImage *image,VkFormat format,VkImageUsageFlags usage,uint32_t width,uint32_t height){
-    return vulkan_image_create_aspect(v,image,format,usage,width,height,VK_IMAGE_ASPECT_COLOR_BIT);
-}
-int vulkan_image_create_aspect(VulkanDevice *v,VulkanImage *image,VkFormat format,VkImageUsageFlags usage,uint32_t width,uint32_t height,VkImageAspectFlags aspect){
+static int image_create(VulkanDevice *v,VulkanImage *image,VkFormat format,VkImageUsageFlags usage,uint32_t width,uint32_t height,uint32_t mip_levels,VkImageAspectFlags aspect){
     VkImageCreateInfo create={VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};VkMemoryRequirements r;VkMemoryAllocateInfo a={VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
     VkImageViewCreateInfo view={VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};VkFormatProperties supported;VkFormatFeatureFlags required=0;
+    if(!mip_levels)mip_levels=1;
     memset(image,0,sizeof(*image));v->format_properties(v->physical,format,&supported);
     if(usage&VK_IMAGE_USAGE_STORAGE_BIT)required|=VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT;
     if(usage&VK_IMAGE_USAGE_SAMPLED_BIT)required|=VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT;
     if(usage&VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT)required|=VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT;
     if(usage&VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT)required|=VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT;
     if((supported.optimalTilingFeatures&required)!=required){fprintf(stderr,"Vulkan format %u lacks required features\n",format);return 0;}
-    create.imageType=VK_IMAGE_TYPE_2D;create.format=format;create.extent=(VkExtent3D){width,height,1};create.mipLevels=create.arrayLayers=1;
+    create.imageType=VK_IMAGE_TYPE_2D;create.format=format;create.extent=(VkExtent3D){width,height,1};create.mipLevels=mip_levels;create.arrayLayers=1;
     create.samples=VK_SAMPLE_COUNT_1_BIT;create.tiling=VK_IMAGE_TILING_OPTIMAL;create.usage=usage;create.sharingMode=VK_SHARING_MODE_EXCLUSIVE;
     CHECK(v->CreateImage(v->device,&create,NULL,&image->image));v->GetImageMemoryRequirements(v->device,image->image,&r);a.allocationSize=r.size;
     if(!memory_type(v,r.memoryTypeBits,VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,&a.memoryTypeIndex))goto fail;
     CHECK(v->AllocateMemory(v->device,&a,NULL,&image->memory));CHECK(v->BindImageMemory(v->device,image->image,image->memory,0));
-    view.image=image->image;view.viewType=VK_IMAGE_VIEW_TYPE_2D;view.format=format;view.subresourceRange=(VkImageSubresourceRange){aspect,0,1,0,1};
+    view.image=image->image;view.viewType=VK_IMAGE_VIEW_TYPE_2D;view.format=format;view.subresourceRange=(VkImageSubresourceRange){aspect,0,mip_levels,0,1};
     CHECK(v->CreateImageView(v->device,&view,NULL,&image->view));return 1;
 fail:vulkan_image_destroy(v,image);return 0;
+}
+int vulkan_image_create(VulkanDevice *v,VulkanImage *image,VkFormat format,VkImageUsageFlags usage,uint32_t width,uint32_t height){
+    return image_create(v,image,format,usage,width,height,1,VK_IMAGE_ASPECT_COLOR_BIT);
+}
+int vulkan_image_create_mipmapped(VulkanDevice *v,VulkanImage *image,VkFormat format,VkImageUsageFlags usage,uint32_t width,uint32_t height,uint32_t mip_levels){
+    return image_create(v,image,format,usage,width,height,mip_levels,VK_IMAGE_ASPECT_COLOR_BIT);
+}
+int vulkan_image_create_aspect(VulkanDevice *v,VulkanImage *image,VkFormat format,VkImageUsageFlags usage,uint32_t width,uint32_t height,VkImageAspectFlags aspect){
+    return image_create(v,image,format,usage,width,height,1,aspect);
 }
 void vulkan_image_destroy(VulkanDevice *v,VulkanImage *image){
     if(image->image)vulkan_queue_drain(v);

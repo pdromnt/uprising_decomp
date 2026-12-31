@@ -36,6 +36,7 @@ typedef struct VulkanDevice {
     PFN_vkDestroyDebugUtilsMessengerEXT destroy_debug;VkDebugUtilsMessengerEXT debug;
     unsigned validation_errors;
     int fsr3_storage_supported;
+    int anisotropy_supported;
     VkPipelineCache pipeline_cache;
     char cache_path[4128];size_t cache_bytes;uint64_t cache_hash;
     int defer_submissions;unsigned pending_count;VkCommandBuffer pending[64];
@@ -60,6 +61,7 @@ void vulkan_buffer_destroy(VulkanDevice *,VulkanBuffer *);
 int vulkan_buffer_write(VulkanDevice *,VulkanBuffer *,const void *,size_t);
 int vulkan_buffer_read(VulkanDevice *,VulkanBuffer *,void *,size_t);
 int vulkan_image_create(VulkanDevice *,VulkanImage *,VkFormat,VkImageUsageFlags,uint32_t,uint32_t);
+int vulkan_image_create_mipmapped(VulkanDevice *,VulkanImage *,VkFormat,VkImageUsageFlags,uint32_t,uint32_t,uint32_t mip_levels);
 int vulkan_image_create_aspect(VulkanDevice *,VulkanImage *,VkFormat,VkImageUsageFlags,uint32_t,uint32_t,VkImageAspectFlags);
 void vulkan_image_destroy(VulkanDevice *,VulkanImage *);
 int vulkan_command_begin(VulkanDevice *,VkCommandBuffer *);

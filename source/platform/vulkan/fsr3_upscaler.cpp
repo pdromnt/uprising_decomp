@@ -61,6 +61,8 @@ extern "C" Fsr3Upscaler *fsr3_upscaler_open(VulkanDevice *v,uint32_t width,uint3
     {FfxErrorCode result=ffxFsr3UpscalerContextCreate(&s->context,&desc);
     creating=nullptr;
     if(result!=FFX_OK){std::fprintf(stderr,"FSR3 context creation failed: %x\n",result);goto fail;}}
+    {float velocity_factor=0.0f;
+    ffxFsr3UpscalerSetConstant(&s->context,FFX_FSR3UPSCALER_CONFIGURE_UPSCALE_KEY_FVELOCITYFACTOR,&velocity_factor);}
     s->created=true;active=s;
     {const VkFormat formats[3]={VK_FORMAT_R32_SFLOAT,VK_FORMAT_R16G16_SFLOAT,VK_FORMAT_R32_UINT};
     // The SDK clears reconstructed depth during reset using a transfer job.

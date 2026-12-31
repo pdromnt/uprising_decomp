@@ -65,8 +65,9 @@ vec4 sample_material(vec2 uv) {
                mix(keyed_texel(p+ivec2(0,1)),keyed_texel(p+ivec2(1,1)),f.x),f.y);
 }
 void main() {
+    float scale=float(max(1u,(material.padding.x>>8u)&255u));
     if(material.mask_enabled!=0){
-        vec2 uv=(gl_FragCoord.xy-material.mask_bounds.xy)/(material.mask_bounds.zw-material.mask_bounds.xy);
+        vec2 uv=(gl_FragCoord.xy/scale-material.mask_bounds.xy)/(material.mask_bounds.zw-material.mask_bounds.xy);
         if(any(lessThan(uv,vec2(0))) || any(greaterThan(uv,vec2(1))) || texture(coverage,vec2(uv.x,1.0-uv.y)).a<0.5)discard;
     }
     // Preserve projected s/w,t/w,1/w interpolation from the existing device.
@@ -98,7 +99,7 @@ void main() {
     output_reciprocal_depth=(material.padding.x&4u)!=0u?0.0:clamp(texture_coordinate.z*material.depth_scale,0.0,1.0);
     output_motion=vec4(0,0,0,1);
     if(previous_coordinate.w>=0.99999 && previous_coordinate.z>0.0)
-        output_motion=vec4(previous_coordinate.xy/previous_coordinate.z-(gl_FragCoord.xy-material.jitter),1,0);
+        output_motion=vec4((previous_coordinate.xy/previous_coordinate.z)*scale-(gl_FragCoord.xy-material.jitter),1,0);
     // The game leaves blending enabled for opaque terrain too. Only actual
     // translucency rejects valid solid history. A no-write, zero-alpha blended
     // effect contributes no color and must preserve the underlying history.

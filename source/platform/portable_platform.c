@@ -629,9 +629,11 @@ int game_application_renderer_warmup(GameApplication *a){
     const float clear[4]={0,0,0,1};Uint64 started=SDL_GetTicksNS();int temporal;
     if(!g || g->application!=a || !render_ready() || !(n=g->vulkan))return 0;
     v=vulkan_menu_device(n->menu);temporal=game_display_temporal_output(a,output);
+    if(!vk1_ensure_scale(n,vk1_desired_scale(output,temporal)))return 0;
     for(unsigned i=0;i<2;i++)if(!vulkan_draw_warmup(n->frame+i,1))return 0;
     if(temporal){
-        uint32_t width=g->width,height=g->height;
+        uint32_t scale=n->render_scale?n->render_scale:1u;
+        uint32_t width=g->width*scale,height=g->height*scale;
         uint32_t ow=game_display_temporal_native(a)?width:output[0],oh=game_display_temporal_native(a)?height:output[1];
         if(!n->upscaler){
             n->upscaler=fsr3_upscaler_open(v,width,height,ow,oh);if(!n->upscaler)return 0;
@@ -664,6 +666,8 @@ int game_application_scene_depth(GameApplication *a,int enabled){
         for(i=0;i<5;i++){uint32_t bits=game_memory_read_u32(&a->memory,fields[i]);memcpy(projection+i,&bits,4);}
         for(i=0;i<12;i++){uint32_t bits=game_memory_read_u32(&a->memory,0x5cedf0+i*4);memcpy(view+i,&bits,4);}
         if(a->memory.fault)return 0;
+        int camera_stationary=n->history_pose.frame && n->history_pose.frame==n->frames;
+        if(camera_stationary)for(i=0;i<12;i++)if(fabsf(view[i]-n->history_pose.view[i])>=1e-5f){camera_stationary=0;break;}
         /* Half the4096-unit spatial cell is a conservative single-frame jump.
          * Check elapsed time before resolving any geometry or sky samples. */
         n->history_cut_reasons=render_motion_camera(&n->history_pose,n->frames+1,view_time,view,2048);
@@ -688,7 +692,7 @@ int game_application_scene_depth(GameApplication *a,int enabled){
             if(a->memory.fault || right<=left || bottom<=top || right>render_current->width || bottom>render_current->height)return 0;
             crop[0]=left;crop[1]=top;crop[2]=right-left;crop[3]=bottom-top;
         }
-        if(camera!=n->history_camera || mode!=n->history_mode || memcmp(projection,n->history_projection,sizeof(projection)) || memcmp(crop,n->fsr_crop,sizeof(crop))){vk1_history_reset(n);n->fsr_reset=1;}
+        if(camera!=n->history_camera || mode!=n->history_mode || memcmp(projection,n->history_projection,sizeof(projection)) || memcmp(crop,n->fsr_crop,sizeof(crop))){vk1_history_reset(n);n->fsr_reset=1;camera_stationary=0;}
         n->history_camera=camera;n->history_mode=mode;memcpy(n->history_projection,projection,sizeof(projection));
         memcpy(n->fsr_crop,crop,sizeof(crop));
         /* Subtracting the crop origin centers the actual monitor camera.
@@ -697,9 +701,19 @@ int game_application_scene_depth(GameApplication *a,int enabled){
         n->spatial_view=n->spatial_view && fabsf(projection[0]-(crop[0]+crop[2]*.5f))<.01f && fabsf(projection[1]-(crop[1]+crop[3]*.5f))<.01f;
         if(n->fsr_monitor && !n->fsr_view && !n->spatial_view)return 0;
         if(!n->fsr_view){n->fsr_reset=1;n->fsr_time=0;}
-        if(n->fsr_view)render_motion_jitter(n->frames,fsr3_upscaler_jitter_phases(crop[2],game_display_temporal_native(a)?crop[2]:(uint32_t)(((uint64_t)crop[2]*output[0]+render_current->width-1)/render_current->width)),jitter);
-        else
-        if(n->jitter_enabled)render_motion_jitter(n->frames,8,jitter);
+        if(camera_stationary && n->fsr_view && !n->fsr_reset && !n->history_cut_reasons){
+            if(n->stationary_frames<1000u)n->stationary_frames++;
+        }else n->stationary_frames=0;
+        if(n->fsr_view){
+            uint32_t scale=n->render_scale?n->render_scale:1u;
+            uint32_t render_width=crop[2]*scale;
+            uint32_t fsr_output_width=game_display_temporal_native(a)?render_width:(uint32_t)(((uint64_t)crop[2]*output[0]+render_current->width-1)/render_current->width);
+            render_motion_jitter(n->frames,fsr3_upscaler_jitter_phases(render_width,fsr_output_width),jitter);
+            if(n->stationary_frames>=16u){
+                float damp=n->stationary_frames>=24u?0.0f:1.0f-(float)(n->stationary_frames-15u)/8.0f;
+                jitter[0]*=damp;jitter[1]*=damp;
+            }
+        }else if(n->jitter_enabled)render_motion_jitter(n->frames,8,jitter);
         /* Terrain and model near clipping both use z=10. The infinite depth
          * encoding does not remove their existing finite visibility limits. */
         if(!vulkan_draw_projection(vk1_back(),10,projection[4],jitter[0],jitter[1]))return 0;

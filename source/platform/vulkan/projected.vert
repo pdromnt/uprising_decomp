@@ -18,8 +18,9 @@ layout(location=3) out vec4 previous_coordinate;
 void main() {
     // Game vertices are already projected, with a top-left pixel origin.
     // Vulkan's positive-height viewport maps NDC -1 to the top edge.
-    gl_Position=vec4((position.xy+material.jitter)/material.extent*2.0-1.0,position.z,1.0);
-    gl_PointSize=1.0;
+    float scale=float(max(1u,(material.padding.x>>8u)&255u));
+    gl_Position=vec4((position.xy*scale+material.jitter)/(material.extent*scale)*2.0-1.0,position.z,1.0);
+    gl_PointSize=scale;
     vertex_color=color;
     texture_coordinate=projective_uv;
     distance_to_camera=fog_distance;

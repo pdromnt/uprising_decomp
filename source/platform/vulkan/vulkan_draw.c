@@ -16,20 +16,36 @@ enum {CAPTURE_RECIPROCAL_DEPTH=256,CAPTURE_REACTIVE=512,CAPTURE_SCENE=1024};
 #define VK(call) do {VkResult status=(call);if(status!=VK_SUCCESS){fprintf(stderr,"Vulkan draw %s: %d\n",#call,(int)status);goto fail;}}while(0)
 #define TRY(call) do {if(!(call))goto fail;}while(0)
 
-int vulkan_draw_texture_create(VulkanDraw *d,VulkanDrawTexture *t,const uint8_t *rgba,uint32_t width,uint32_t height,int linear,int repeat){
+static uint32_t compute_mip_levels(VulkanDevice *v,uint32_t width,uint32_t height){
+    VkFormatProperties props;uint32_t levels=1,extent=width>height?width:height;
+    v->format_properties(v->physical,VK_FORMAT_R8G8B8A8_UNORM,&props);
+    if((props.optimalTilingFeatures&(VK_FORMAT_FEATURE_BLIT_SRC_BIT|VK_FORMAT_FEATURE_BLIT_DST_BIT|VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT))!=
+       (VK_FORMAT_FEATURE_BLIT_SRC_BIT|VK_FORMAT_FEATURE_BLIT_DST_BIT|VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT))return 1;
+    while(extent>1){extent>>=1;levels++;}
+    return levels;
+}
+static int texture_create(VulkanDraw *d,VulkanDrawTexture *t,const uint8_t *rgba,uint32_t width,uint32_t height,int linear,int repeat,int mipmapped){
     VulkanDevice *v=d->device;
     VkSamplerCreateInfo sampler={VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
     VkDescriptorSetAllocateInfo allocate={VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
     VkDescriptorImageInfo info;VkWriteDescriptorSet write={VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+    VkImageUsageFlags usage=VK_IMAGE_USAGE_SAMPLED_BIT|VK_IMAGE_USAGE_TRANSFER_DST_BIT;
     size_t bytes;
     if(!width || !height || !rgba || width>v->properties.limits.maxImageDimension2D ||
        height>v->properties.limits.maxImageDimension2D || (uint64_t)width*height>SIZE_MAX/4)return 0;
     memset(t,0,sizeof(*t));bytes=(size_t)width*height*4;
     t->width=width;t->height=height;
+    t->mip_levels=mipmapped?compute_mip_levels(v,width,height):1;
+    if(t->mip_levels>1)usage|=VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
     TRY(vulkan_buffer_create(v,&t->upload,bytes,VK_BUFFER_USAGE_TRANSFER_SRC_BIT));
-    TRY(vulkan_image_create(v,&t->image,VK_FORMAT_R8G8B8A8_UNORM,VK_IMAGE_USAGE_SAMPLED_BIT|VK_IMAGE_USAGE_TRANSFER_DST_BIT,width,height));
+    TRY(vulkan_image_create_mipmapped(v,&t->image,VK_FORMAT_R8G8B8A8_UNORM,usage,width,height,t->mip_levels));
     sampler.magFilter=sampler.minFilter=linear?VK_FILTER_LINEAR:VK_FILTER_NEAREST;
-    sampler.mipmapMode=VK_SAMPLER_MIPMAP_MODE_NEAREST;
+    sampler.mipmapMode=linear && t->mip_levels>1?VK_SAMPLER_MIPMAP_MODE_LINEAR:VK_SAMPLER_MIPMAP_MODE_NEAREST;
+    sampler.minLod=0.0f;sampler.maxLod=t->mip_levels>1?VK_LOD_CLAMP_NONE:0.0f;
+    if(linear && t->mip_levels>1 && v->anisotropy_supported){
+        sampler.anisotropyEnable=VK_TRUE;
+        sampler.maxAnisotropy=fminf(16.0f,v->properties.limits.maxSamplerAnisotropy);
+    }
     sampler.addressModeU=sampler.addressModeV=sampler.addressModeW=repeat?VK_SAMPLER_ADDRESS_MODE_REPEAT:VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
     VK(v->CreateSampler(v->device,&sampler,NULL,&t->sampler));
     t->pool=d->descriptors;allocate.descriptorPool=t->pool;allocate.descriptorSetCount=1;allocate.pSetLayouts=&d->texture_layout;
@@ -41,22 +57,55 @@ int vulkan_draw_texture_create(VulkanDraw *d,VulkanDrawTexture *t,const uint8_t 
 fail:
     vulkan_draw_texture_destroy(d,t);return 0;
 }
+int vulkan_draw_texture_create(VulkanDraw *d,VulkanDrawTexture *t,const uint8_t *rgba,uint32_t width,uint32_t height,int linear,int repeat){
+    return texture_create(d,t,rgba,width,height,linear,repeat,0);
+}
+int vulkan_draw_texture_create_mipmapped(VulkanDraw *d,VulkanDrawTexture *t,const uint8_t *rgba,uint32_t width,uint32_t height,int linear,int repeat){
+    return texture_create(d,t,rgba,width,height,linear,repeat,1);
+}
 int vulkan_draw_texture_update(VulkanDraw *d,VulkanDrawTexture *t,const uint8_t *rgba,size_t bytes){
     if(bytes!=(size_t)t->width*t->height*4)return 0;
     return vulkan_draw_texture_region(d,t,rgba,0,0,t->width,t->height);
 }
 static void texture_copy_record(VulkanDevice *v,VkCommandBuffer command,VulkanDrawTexture *t,uint32_t x,uint32_t y,uint32_t width,uint32_t height){
     VkImageMemoryBarrier barrier={VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};VkBufferImageCopy copy={0};
+    uint32_t mip_levels=t->mip_levels?t->mip_levels:1;
     barrier.oldLayout=t->initialized?VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL:VK_IMAGE_LAYOUT_UNDEFINED;
     barrier.srcAccessMask=t->initialized?VK_ACCESS_SHADER_READ_BIT:0;barrier.newLayout=VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
     barrier.dstAccessMask=VK_ACCESS_TRANSFER_WRITE_BIT;barrier.srcQueueFamilyIndex=barrier.dstQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED;
-    barrier.image=t->image.image;barrier.subresourceRange=(VkImageSubresourceRange){VK_IMAGE_ASPECT_COLOR_BIT,0,1,0,1};
+    barrier.image=t->image.image;barrier.subresourceRange=(VkImageSubresourceRange){VK_IMAGE_ASPECT_COLOR_BIT,0,mip_levels,0,1};
     v->CmdPipelineBarrier(command,t->initialized?VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT:VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,VK_PIPELINE_STAGE_TRANSFER_BIT,0,0,NULL,0,NULL,1,&barrier);
     copy.imageSubresource=(VkImageSubresourceLayers){VK_IMAGE_ASPECT_COLOR_BIT,0,0,1};copy.imageExtent=(VkExtent3D){width,height,1};copy.imageOffset=(VkOffset3D){(int32_t)x,(int32_t)y,0};
     v->CmdCopyBufferToImage(command,t->upload.buffer,t->image.image,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,1,&copy);
-    barrier.oldLayout=barrier.newLayout;barrier.newLayout=VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-    barrier.srcAccessMask=VK_ACCESS_TRANSFER_WRITE_BIT;barrier.dstAccessMask=VK_ACCESS_SHADER_READ_BIT;
-    v->CmdPipelineBarrier(command,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,0,0,NULL,0,NULL,1,&barrier);
+    if(mip_levels>1){
+        int32_t mw=(int32_t)t->width,mh=(int32_t)t->height;
+        barrier.subresourceRange.levelCount=1;
+        for(uint32_t level=1;level<mip_levels;level++){
+            int32_t nw=mw>1?mw/2:1,nh=mh>1?mh/2:1;
+            VkImageBlit blit={0};
+            barrier.subresourceRange.baseMipLevel=level-1;
+            barrier.oldLayout=VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;barrier.newLayout=VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+            barrier.srcAccessMask=VK_ACCESS_TRANSFER_WRITE_BIT;barrier.dstAccessMask=VK_ACCESS_TRANSFER_READ_BIT;
+            v->CmdPipelineBarrier(command,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_TRANSFER_BIT,0,0,NULL,0,NULL,1,&barrier);
+            blit.srcSubresource=(VkImageSubresourceLayers){VK_IMAGE_ASPECT_COLOR_BIT,level-1,0,1};
+            blit.srcOffsets[1]=(VkOffset3D){mw,mh,1};
+            blit.dstSubresource=(VkImageSubresourceLayers){VK_IMAGE_ASPECT_COLOR_BIT,level,0,1};
+            blit.dstOffsets[1]=(VkOffset3D){nw,nh,1};
+            v->CmdBlitImage(command,t->image.image,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,t->image.image,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,1,&blit,VK_FILTER_LINEAR);
+            barrier.oldLayout=VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;barrier.newLayout=VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+            barrier.srcAccessMask=VK_ACCESS_TRANSFER_READ_BIT;barrier.dstAccessMask=VK_ACCESS_SHADER_READ_BIT;
+            v->CmdPipelineBarrier(command,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,0,0,NULL,0,NULL,1,&barrier);
+            mw=nw;mh=nh;
+        }
+        barrier.subresourceRange.baseMipLevel=mip_levels-1;
+        barrier.oldLayout=VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;barrier.newLayout=VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        barrier.srcAccessMask=VK_ACCESS_TRANSFER_WRITE_BIT;barrier.dstAccessMask=VK_ACCESS_SHADER_READ_BIT;
+        v->CmdPipelineBarrier(command,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,0,0,NULL,0,NULL,1,&barrier);
+    }else{
+        barrier.oldLayout=barrier.newLayout;barrier.newLayout=VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        barrier.srcAccessMask=VK_ACCESS_TRANSFER_WRITE_BIT;barrier.dstAccessMask=VK_ACCESS_SHADER_READ_BIT;
+        v->CmdPipelineBarrier(command,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,0,0,NULL,0,NULL,1,&barrier);
+    }
     t->initialized=1;
 }
 int vulkan_draw_texture_region(VulkanDraw *d,VulkanDrawTexture *t,const uint8_t *rgba,uint32_t x,uint32_t y,uint32_t width,uint32_t height){
@@ -82,7 +131,13 @@ static VkDescriptorSet texture_binding(VulkanDraw *d,VulkanDrawTexture *t){
     if(d->texture_sampler<0)return t->descriptor;
     key=(unsigned)d->texture_sampler;if(key>=8)return VK_NULL_HANDLE;if(t->variants[key])return t->variants[key];
     if(!d->samplers[key]){
-        sampler.magFilter=sampler.minFilter=key&1?VK_FILTER_LINEAR:VK_FILTER_NEAREST;sampler.mipmapMode=VK_SAMPLER_MIPMAP_MODE_NEAREST;
+        sampler.magFilter=sampler.minFilter=key&1?VK_FILTER_LINEAR:VK_FILTER_NEAREST;
+        sampler.mipmapMode=key&1?VK_SAMPLER_MIPMAP_MODE_LINEAR:VK_SAMPLER_MIPMAP_MODE_NEAREST;
+        sampler.minLod=0.0f;sampler.maxLod=key&1?VK_LOD_CLAMP_NONE:0.0f;
+        if((key&1) && v->anisotropy_supported){
+            sampler.anisotropyEnable=VK_TRUE;
+            sampler.maxAnisotropy=fminf(16.0f,v->properties.limits.maxSamplerAnisotropy);
+        }
         sampler.addressModeU=key&2?VK_SAMPLER_ADDRESS_MODE_REPEAT:VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
         sampler.addressModeV=key&4?VK_SAMPLER_ADDRESS_MODE_REPEAT:VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;sampler.addressModeW=VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
         VK(v->CreateSampler(v->device,&sampler,NULL,d->samplers+key));
@@ -153,7 +208,7 @@ int vulkan_draw_open(VulkanDraw *d,VulkanDevice *v,uint32_t width,uint32_t heigh
     VkShaderModuleCreateInfo shader={VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};VkDescriptorSetLayout layouts[2];
     const uint8_t white[4]={255,255,255,255};
     memset(d,0,sizeof(*d));d->device=v;d->width=width;d->height=height;
-    d->texture_sampler=-1;d->scene_depth_scale=1;
+    d->texture_sampler=-1;d->scene_depth_scale=1;d->render_scale=1;
     d->clear_depth=1;d->material.extent[0]=(float)width;d->material.extent[1]=(float)height;
     d->material.color_mode=d->material.alpha_mode=4;d->material.alpha_function=4;
     if(!width || !height || width>v->properties.limits.maxFramebufferWidth || height>v->properties.limits.maxFramebufferHeight || (uint64_t)width*height>SIZE_MAX/16)goto fail;
@@ -203,6 +258,33 @@ int vulkan_draw_open(VulkanDraw *d,VulkanDevice *v,uint32_t width,uint32_t heigh
 fail:
 
     vulkan_draw_close(d);return 0;
+}
+int vulkan_draw_resize(VulkanDraw *d,uint32_t width,uint32_t height){
+    VulkanDevice *v=d?d->device:NULL;VkFramebufferCreateInfo fb={VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO};
+    VkImageView views[5];unsigned i;
+    if(!v || d->recording || !width || !height || width>v->properties.limits.maxFramebufferWidth ||
+       height>v->properties.limits.maxFramebufferHeight || (uint64_t)width*height>SIZE_MAX/16)return 0;
+    if(d->width==width && d->height==height)return 1;
+    vulkan_queue_drain(v);v->DeviceWaitIdle(v->device);
+    for(i=0;i<1728;i++)if(d->pipelines[i]){v->DestroyPipeline(v->device,d->pipelines[i],NULL);d->pipelines[i]=VK_NULL_HANDLE;}
+    if(d->depth_copy_pipeline){v->DestroyPipeline(v->device,d->depth_copy_pipeline,NULL);d->depth_copy_pipeline=VK_NULL_HANDLE;}
+    if(d->framebuffer){v->DestroyFramebuffer(v->device,d->framebuffer,NULL);d->framebuffer=VK_NULL_HANDLE;}
+    vulkan_image_destroy(v,&d->color);vulkan_image_destroy(v,&d->depth);
+    vulkan_image_destroy(v,&d->reciprocal_depth);vulkan_image_destroy(v,&d->motion);
+    vulkan_image_destroy(v,&d->scene);vulkan_buffer_destroy(v,&d->readback);
+    d->width=width;d->height=height;d->has_frame=0;d->depth_copy_source=VK_NULL_HANDLE;
+    TRY(vulkan_image_create(v,&d->color,VK_FORMAT_R8G8B8A8_UNORM,VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT|VK_IMAGE_USAGE_TRANSFER_SRC_BIT|VK_IMAGE_USAGE_TRANSFER_DST_BIT|VK_IMAGE_USAGE_STORAGE_BIT|VK_IMAGE_USAGE_SAMPLED_BIT,width,height));
+    TRY(vulkan_image_create_aspect(v,&d->depth,VK_FORMAT_D32_SFLOAT,VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT|VK_IMAGE_USAGE_SAMPLED_BIT,width,height,VK_IMAGE_ASPECT_DEPTH_BIT));
+    TRY(vulkan_image_create(v,&d->reciprocal_depth,VK_FORMAT_R32_SFLOAT,VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT|VK_IMAGE_USAGE_TRANSFER_SRC_BIT|VK_IMAGE_USAGE_SAMPLED_BIT,width,height));
+    TRY(vulkan_image_create(v,&d->motion,VK_FORMAT_R32G32B32A32_SFLOAT,VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT|VK_IMAGE_USAGE_TRANSFER_SRC_BIT|VK_IMAGE_USAGE_SAMPLED_BIT,width,height));
+    TRY(vulkan_image_create(v,&d->scene,VK_FORMAT_R8G8B8A8_UNORM,VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT|VK_IMAGE_USAGE_TRANSFER_SRC_BIT|VK_IMAGE_USAGE_SAMPLED_BIT,width,height));
+    TRY(vulkan_buffer_create(v,&d->readback,(VkDeviceSize)width*height*16,VK_BUFFER_USAGE_TRANSFER_DST_BIT));
+    views[0]=d->color.view;views[1]=d->depth.view;views[2]=d->reciprocal_depth.view;views[3]=d->motion.view;views[4]=d->scene.view;
+    fb.renderPass=d->pass;fb.attachmentCount=5;fb.pAttachments=views;fb.width=width;fb.height=height;fb.layers=1;
+    VK(v->CreateFramebuffer(v->device,&fb,NULL,&d->framebuffer));
+    return 1;
+fail:
+    return 0;
 }
 void vulkan_draw_close(VulkanDraw *d){
     if(d->device)vulkan_queue_drain(d->device);
@@ -372,7 +454,8 @@ static int draw_primitives(VulkanDraw *d,const VulkanDrawVertex *vertices,uint32
      * output, but reject their changing color just like no-write translucency. */
     material.padding[0]=(flags&CAPTURE_REACTIVE?1u:0u)|
         (flags&VULKAN_DRAW_BLEND?2u:0u)|
-        (d->capture_background?4u:0u);
+        (d->capture_background?4u:0u)|
+        (((d->render_scale>1u && d->render_scale<=255u)?d->render_scale:1u)<<8u);
     material.depth_scale=d->scene_depth_scale;
     if(!d->capture_background)material.background_valid=0;
     material.jitter[0]=flags&CAPTURE_SCENE?d->scene_jitter[0]:0;

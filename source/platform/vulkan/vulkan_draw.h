@@ -16,7 +16,7 @@ typedef struct VulkanDrawMaterial {
 } VulkanDrawMaterial;
 typedef struct VulkanDrawTexture {
     VulkanImage image;VkSampler sampler;VkDescriptorSet descriptor;
-    VulkanBuffer upload;uint32_t width,height;int initialized;
+    VulkanBuffer upload;uint32_t width,height,mip_levels;int initialized;
     int atlas; /*1024x1024 immutable32x32 UI tiles; material.padding[1] is slot+1. */
     VkDescriptorPool pool;VkDescriptorSet variants[8];
 } VulkanDrawTexture;
@@ -47,7 +47,7 @@ typedef struct VulkanDraw {
     /* Background capture writes motion at infinite depth (zero near/z).
      * Other scene-only layers raise rejection without replacing vectors. */
     int capture_depth,capture_scene,capture_background,clear_reciprocal,clear_depth_on_resume;
-    float scene_jitter[2],scene_depth_scale;
+    float scene_jitter[2],scene_depth_scale;uint32_t render_scale;
     VkPipeline depth_copy_pipeline;VkShaderModule depth_copy_shaders[2];
     VkDescriptorSet depth_copy_set;VkImageView depth_copy_source;
     /* Borrowed until finish: upload with the draw, without an extra submission. */
@@ -58,6 +58,7 @@ typedef struct VulkanDraw {
  * only to captured world draws; previous positions remain unjittered. */
 int vulkan_draw_projection(VulkanDraw *,float near_z,float numerator,float jitter_x,float jitter_y);
 int vulkan_draw_open(VulkanDraw *,VulkanDevice *,uint32_t width,uint32_t height);
+int vulkan_draw_resize(VulkanDraw *,uint32_t width,uint32_t height);
 /* Common native world/UI states, without drawing or changing simulation. */
 int vulkan_draw_warmup(VulkanDraw *,int world);
 /* Copy the current frame's hardware W-depth to a differently sized output.
@@ -68,6 +69,7 @@ void vulkan_draw_close(VulkanDraw *);
  * finish(). Flush before mutating texels referenced by queued batches. Disjoint
  * atlas regions may be uploaded before the queued draws are submitted. */
 int vulkan_draw_texture_create(VulkanDraw *,VulkanDrawTexture *,const uint8_t *rgba,uint32_t width,uint32_t height,int linear,int repeat);
+int vulkan_draw_texture_create_mipmapped(VulkanDraw *,VulkanDrawTexture *,const uint8_t *rgba,uint32_t width,uint32_t height,int linear,int repeat);
 void vulkan_draw_texture_destroy(VulkanDraw *,VulkanDrawTexture *);
 int vulkan_draw_texture_update(VulkanDraw *,VulkanDrawTexture *,const uint8_t *rgba,size_t bytes);
 int vulkan_draw_texture_region(VulkanDraw *,VulkanDrawTexture *,const uint8_t *rgba,uint32_t x,uint32_t y,uint32_t width,uint32_t height);

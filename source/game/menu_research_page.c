@@ -170,7 +170,7 @@ int game_menu_strategic_toggle(GameApplication *a,uint32_t phase) {
         x=320-width/2;y=240-height/2;
         if(!game_menu_widget_position(a,p,x,y,1000,0))goto failed;
         for(i=0;i<4;++i) {
-            p=game_menu_button_create(a,5000,names[family][i],UINT32_MAX,0,0,callbacks[i]);
+            p=game_menu_button_create(a,5000,names[family][i],UINT32_MAX,UINT32_MAX,0,callbacks[i]);
             if(!p)goto failed;
             put(a,slots[i+1],p);
             if(!game_menu_widget_position(a,p,x+36,y+40+i*37,1001,0))goto failed;

@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(Uprising VERSION 0.3.0 LANGUAGES C)
+project(Uprising VERSION 0.3.1 LANGUAGES C)
 if(NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
     message(FATAL_ERROR "Uprising requires a 64-bit target (x64 or ARM64)")
 endif()
